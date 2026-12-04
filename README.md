@@ -44,3 +44,10 @@ cargo test
 - **scrcpy-server (v5.0.1):** Included in `resources/scrcpy-server` under Apache-2.0 / GPLv3 notices (`resources/scrcpy-server.LICENSE.txt`).
 - **FFmpeg (9.1 shared):** Bundled in `resources/ffmpeg/` under **GPLv3** (`resources/ffmpeg/LICENSE`).
 - **Android Platform Tools (ADB):** Bundled in `resources/adb/` (`resources/adb/NOTICE.txt`).
+
+
+### Dukungan
+
+Jika Achlys Sync bermanfaat bagi Anda, Anda dapat mendukung pengembangannya melalui Saweria:
+
+[Dukung achlysmoros | Saweria](https://saweria.co/achlysmoros)

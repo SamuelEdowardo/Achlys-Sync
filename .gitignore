@@ -1,0 +1,11 @@
+/target/
+/dist/
+**/*.pdb
+*.user
+.DS_Store
+
+# Large runtime binaries (distributed via Releases / installer)
+/resources/adb/*.exe
+/resources/adb/*.dll
+/resources/ffmpeg/*.dll
+/resources/scrcpy-server

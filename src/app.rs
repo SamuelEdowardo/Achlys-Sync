@@ -138,6 +138,7 @@ pub struct AchlysSyncApp {
     phone_screen_off: bool,
     applied_theme: Option<ThemeMode>,
     applied_always_on_top: Option<bool>,
+    applied_fullscreen: bool,
 }
 
 impl AchlysSyncApp {
@@ -225,6 +226,7 @@ impl AchlysSyncApp {
             phone_screen_off: false,
             applied_theme: None,
             applied_always_on_top: None,
+            applied_fullscreen: false,
         };
 
         app.apply_theme(&cc.egui_ctx);
@@ -246,8 +248,27 @@ impl AchlysSyncApp {
         self.applied_always_on_top = Some(self.settings.always_on_top);
     }
 
+    fn sync_stream_mode_fullscreen(&mut self, ctx: &egui::Context, active: bool) {
+        if self.applied_fullscreen == active {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(active));
+        self.applied_fullscreen = active;
+    }
+
+    fn enter_stream_mode(&mut self, ctx: &egui::Context) {
+        self.clean_mode = true;
+        self.clean_mode_entered_at = Instant::now();
+        self.sync_stream_mode_fullscreen(ctx, true);
+    }
+
+    fn exit_stream_mode(&mut self, ctx: &egui::Context) {
+        self.clean_mode = false;
+        self.sync_stream_mode_fullscreen(ctx, false);
+    }
+
     fn fit_window_to_aspect(&self, ctx: &egui::Context, aw: u32, ah: u32) {
-        if aw == 0 || ah == 0 {
+        if aw == 0 || ah == 0 || self.clean_mode {
             return;
         }
         let aspect = aw as f32 / ah as f32;
@@ -340,9 +361,10 @@ impl AchlysSyncApp {
             self.active_view = ActiveView::Dashboard;
         }
         if toggle_clean {
-            self.clean_mode = !self.clean_mode;
             if self.clean_mode {
-                self.clean_mode_entered_at = Instant::now();
+                self.exit_stream_mode(ctx);
+            } else {
+                self.enter_stream_mode(ctx);
             }
         }
         if toggle_input_lock {
@@ -848,6 +870,10 @@ impl eframe::App for AchlysSyncApp {
             self.privacy_shield = false;
             self.phone_screen_off = false;
         }
+
+        let should_fullscreen =
+            self.clean_mode && self.active_view == ActiveView::Dashboard && is_streaming;
+        self.sync_stream_mode_fullscreen(ctx, should_fullscreen);
 
         let is_error_now = matches!(session_snap.phase, SessionPhase::Error(_));
         let entered_error = !self.was_session_error && is_error_now;
@@ -1831,7 +1857,7 @@ impl AchlysSyncApp {
                                                             )
                                                             .clicked()
                                                         {
-                                                            self.clean_mode = false;
+                                                            self.exit_stream_mode(ctx);
                                                         }
                                                     });
                                                 });
@@ -1879,7 +1905,7 @@ impl AchlysSyncApp {
                                                         )
                                                         .clicked()
                                                 {
-                                                    self.clean_mode = false;
+                                                    self.exit_stream_mode(ctx);
                                                 }
                                             });
                                         });
@@ -2181,13 +2207,12 @@ impl AchlysSyncApp {
             if ui
                 .button("Stream Mode (F11)")
                 .on_hover_text(
-                    "Hide panels for clean OBS capture (Exit: Esc, F11, Ctrl+Shift+F, or hover top-right)",
+                    "Borderless fullscreen mirror without title bar or close buttons (Exit: Esc, F11, Ctrl+Shift+F, or hover top-right)",
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
-                self.clean_mode = true;
-                self.clean_mode_entered_at = Instant::now();
+                self.enter_stream_mode(ctx);
             }
 
             if session_snap.metrics.video_width > 0

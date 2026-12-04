@@ -17,9 +17,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tracing::{error, info, warn};
 
-const IDLE_REFRESH_INTERVAL: Duration = Duration::from_millis(2500);
-const ACTIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
-const IDLE_RTT_INTERVAL: Duration = Duration::from_secs(12);
+const AUTO_DISCOVERY_INTERVAL: Duration = Duration::from_millis(3000);
 const MAX_RETIRED_IMAGES: usize = 6;
 const BRAND_LOGO_RGBA_64: &[u8] = include_bytes!("../assets/achlys-sync-64.rgba");
 
@@ -112,8 +110,10 @@ pub struct AchlysSyncApp {
     discovery: DiscoverySnapshot,
     selected_hw_serial: Option<String>,
     scanning_devices: bool,
+    manual_scanning: bool,
+    pending_manual_refresh: bool,
     last_refresh_at: Instant,
-    last_rtt_at: Instant,
+    was_session_error: bool,
     adb_error: Option<String>,
     auto_started_serial: Option<String>,
 
@@ -201,8 +201,10 @@ impl AchlysSyncApp {
             discovery: DiscoverySnapshot::default(),
             selected_hw_serial: None,
             scanning_devices: false,
-            last_refresh_at: Instant::now() - ACTIVE_REFRESH_INTERVAL,
-            last_rtt_at: Instant::now() - IDLE_RTT_INTERVAL,
+            manual_scanning: false,
+            pending_manual_refresh: false,
+            last_refresh_at: Instant::now() - AUTO_DISCOVERY_INTERVAL,
+            was_session_error: false,
             adb_error: None,
             auto_started_serial: None,
             selected_pairing_service: None,
@@ -227,7 +229,7 @@ impl AchlysSyncApp {
 
         app.apply_theme(&cc.egui_ctx);
         app.apply_always_on_top(&cc.egui_ctx);
-        app.trigger_device_refresh(cc.egui_ctx.clone(), true, true);
+        app.spawn_device_scan(cc.egui_ctx.clone(), true, true, false);
         app
     }
 
@@ -417,16 +419,37 @@ impl AchlysSyncApp {
         measure_rtt: bool,
     ) {
         if self.scanning_devices {
+            if !self.manual_scanning {
+                self.pending_manual_refresh = true;
+            }
+            return;
+        }
+        self.spawn_device_scan(ctx, include_mdns_and_bt, measure_rtt, true);
+    }
+
+    fn trigger_background_auto_scan(&mut self, ctx: egui::Context) {
+        if self.scanning_devices {
+            return;
+        }
+        self.spawn_device_scan(ctx, true, false, false);
+    }
+
+    fn spawn_device_scan(
+        &mut self,
+        ctx: egui::Context,
+        include_mdns_and_bt: bool,
+        measure_rtt: bool,
+        manual: bool,
+    ) {
+        if self.scanning_devices {
             return;
         }
         let Some(adb) = self.adb.clone() else {
             return;
         };
         self.scanning_devices = true;
+        self.manual_scanning = manual;
         self.last_refresh_at = Instant::now();
-        if measure_rtt {
-            self.last_rtt_at = Instant::now();
-        }
         let pref = self.settings.connection_preference;
         let priority = self.settings.transport_priority;
         let preferred_hw = self.selected_hw_serial.clone();
@@ -651,6 +674,7 @@ impl AchlysSyncApp {
             match ev {
                 BgEvent::DiscoveryDone(res) => {
                     self.scanning_devices = false;
+                    self.manual_scanning = false;
                     match res {
                         Ok(snapshot) => {
                             self.adb_error = None;
@@ -683,6 +707,10 @@ impl AchlysSyncApp {
                         Err(err) => {
                             self.adb_error = Some(err);
                         }
+                    }
+                    if self.pending_manual_refresh {
+                        self.pending_manual_refresh = false;
+                        self.trigger_device_refresh(ctx.clone(), true, true);
                     }
                 }
                 BgEvent::EnableWifiDone(res) => {
@@ -821,17 +849,30 @@ impl eframe::App for AchlysSyncApp {
             self.phone_screen_off = false;
         }
 
-        if !self.scanning_devices {
-            if is_streaming {
-                if self.last_refresh_at.elapsed() >= ACTIVE_REFRESH_INTERVAL {
-                    self.trigger_device_refresh(ctx.clone(), false, false);
-                }
-            } else if self.last_refresh_at.elapsed() >= IDLE_REFRESH_INTERVAL {
-                let measure_rtt = self.last_rtt_at.elapsed() >= IDLE_RTT_INTERVAL;
-                self.trigger_device_refresh(ctx.clone(), true, measure_rtt);
+        let is_error_now = matches!(session_snap.phase, SessionPhase::Error(_));
+        let entered_error = !self.was_session_error && is_error_now;
+        self.was_session_error = is_error_now;
+
+        if entered_error {
+            self.spawn_device_scan(ctx.clone(), true, false, false);
+        } else {
+            // Stop periodic background scanning once a device is connected or while streaming.
+            let waiting_for_device =
+                self.discovery.active_device.is_none() && !self.session.is_busy();
+            if waiting_for_device
+                && !self.scanning_devices
+                && self.last_refresh_at.elapsed() >= AUTO_DISCOVERY_INTERVAL
+            {
+                self.trigger_background_auto_scan(ctx.clone());
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
+
+        let repaint_delay = if self.discovery.active_device.is_none() && !is_streaming {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(2)
+        };
+        ctx.request_repaint_after(repaint_delay);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1067,13 +1108,14 @@ impl AchlysSyncApp {
 
                         ui.add_space(6.0);
 
-                        let refresh_label = if self.scanning_devices {
+                        let refresh_label = if self.manual_scanning {
                             "Scanning..."
                         } else {
                             "Refresh"
                         };
                         if ui
-                            .add_enabled(!self.scanning_devices, egui::Button::new(refresh_label))
+                            .add_enabled(!self.manual_scanning, egui::Button::new(refresh_label))
+                            .on_hover_text("Re-scan USB, Wi-Fi, Bluetooth links and measure latency")
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
@@ -1454,8 +1496,13 @@ impl AchlysSyncApp {
                     .color(pal.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let scan_label = if self.manual_scanning {
+                    "Scanning..."
+                } else {
+                    "Scan Links"
+                };
                 if ui
-                    .add_enabled(!self.scanning_devices, egui::Button::new("Scan Links"))
+                    .add_enabled(!self.manual_scanning, egui::Button::new(scan_label))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {

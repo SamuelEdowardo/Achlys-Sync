@@ -11,7 +11,7 @@ Native Windows 10/11 (x86_64) desktop application for low-latency Android screen
    - **USB:** Enable *USB Debugging* in Android Developer Options, plug in your USB cable, and tap **Allow** on the RSA debugging prompt.
    - **Tri-Link USB + Wi-Fi + Bluetooth (No IP Needed):** Plug in via USB and click **Combine USB + Wi-Fi (+BT)**. Achlys Sync detects Wi-Fi and active Bluetooth PAN tethering automatically. When both USB and Wi-Fi are connected, **Dual-Link Offload** keeps Video + Control on USB while offloading Audio to Wi-Fi concurrently, with automatic link failover if a link drops.
    - **Wi-Fi Auto-Discovery (No USB / No IP Needed):** On Android 11+, open *Settings > Developer options > Wireless debugging*. Your phone appears automatically in **Wireless & Bluetooth Links** via mDNS. Click **Connect** (or **Pair** and enter only the 6-digit pairing code).
-3. **Start Mirroring & Streamer Controls:** Click **Start Mirroring** to stream your device up to 120 FPS (requires a 120Hz+ Android display and monitor). Use **OBS Clean (`F11`)**, **Fit Window**, **Lock Input (`Ctrl+Shift+L`)**, **Privacy Shield (`Ctrl+Shift+B`)**, **Phone Screen Off**, **Paste Clip (`Ctrl+Shift+V`)**, **Always on Top (`Ctrl+Shift+T`)**, **Mute (`Ctrl+M`)**, and **Reset Video**.
+3. **Start Mirroring & Streamer Controls:** Click **Start Mirroring** to stream your device up to 120 FPS (requires a 120Hz+ Android display and monitor). Use **Stream Mode (`F11` / `Ctrl+Shift+F`, exit with `Esc`, `F11`, or top-right hover button)**, **Fit Window**, **Lock Input (`Ctrl+Shift+L`)**, **Privacy Shield (`Ctrl+Shift+B`)**, **Phone Screen Off**, **Paste Clip (`Ctrl+Shift+V`)**, **Always on Top (`Ctrl+Shift+T`)**, **Mute (`Ctrl+M`)**, and **Reset Video**.
 
 ## Project Structure
 

@@ -132,6 +132,7 @@ pub struct AchlysSyncApp {
     input_controller: Option<InputController>,
     touch_simulation: bool,
     clean_mode: bool,
+    clean_mode_entered_at: Instant,
     privacy_shield: bool,
     input_locked: bool,
     phone_screen_off: bool,
@@ -216,6 +217,7 @@ impl AchlysSyncApp {
             input_controller: None,
             touch_simulation: true,
             clean_mode: false,
+            clean_mode_entered_at: Instant::now(),
             privacy_shield: false,
             input_locked: false,
             phone_screen_off: false,
@@ -299,7 +301,10 @@ impl AchlysSyncApp {
         let mut toggle_mute = false;
 
         ctx.input_mut(|i| {
-            if is_active && i.consume_key(egui::Modifiers::NONE, egui::Key::F11) {
+            if is_active
+                && (i.consume_key(egui::Modifiers::NONE, egui::Key::F11)
+                    || i.consume_key(ctrl_shift, egui::Key::F))
+            {
                 toggle_clean = true;
             }
             if self.active_view == ActiveView::Settings
@@ -308,7 +313,6 @@ impl AchlysSyncApp {
                 exit_settings = true;
             } else if is_active
                 && self.clean_mode
-                && self.input_locked
                 && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
             {
                 toggle_clean = true;
@@ -335,6 +339,9 @@ impl AchlysSyncApp {
         }
         if toggle_clean {
             self.clean_mode = !self.clean_mode;
+            if self.clean_mode {
+                self.clean_mode_entered_at = Instant::now();
+            }
         }
         if toggle_input_lock {
             self.input_locked = !self.input_locked;
@@ -1719,6 +1726,73 @@ impl AchlysSyncApp {
                         let aw = session_snap.metrics.video_width;
                         let ah = session_snap.metrics.video_height;
 
+                        let mut exit_bar_hovered = false;
+                        if show_clean_stage {
+                            let top_right_zone = egui::Rect::from_min_max(
+                                egui::pos2((avail.max.x - 250.0).max(avail.min.x), avail.min.y),
+                                egui::pos2(avail.max.x, avail.min.y + 58.0),
+                            );
+                            let hover_top_right = ctx.input(|i| {
+                                i.pointer
+                                    .hover_pos()
+                                    .is_some_and(|p| top_right_zone.contains(p))
+                            });
+                            let intro_visible =
+                                self.clean_mode_entered_at.elapsed() < Duration::from_secs(3);
+                            if intro_visible {
+                                ctx.request_repaint_after(Duration::from_millis(250));
+                            }
+                            if hover_top_right || intro_visible {
+                                let area_resp =
+                                    egui::Area::new(egui::Id::unique("stream_mode_exit_overlay"))
+                                        .order(egui::Order::Foreground)
+                                        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 10.0))
+                                        .show(ctx, |ui| {
+                                            egui::Frame::new()
+                                                .fill(pal.panel)
+                                                .stroke(egui::Stroke::new(1.5, pal.accent_focus))
+                                                .corner_radius(egui::CornerRadius::same(8))
+                                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        if self.input_locked {
+                                                            ui.label(
+                                                                egui::RichText::new("Input Locked")
+                                                                    .size(11.5)
+                                                                    .color(pal.status_warn),
+                                                            );
+                                                        }
+                                                        if self.privacy_shield {
+                                                            ui.label(
+                                                                egui::RichText::new("Privacy On")
+                                                                    .size(11.5)
+                                                                    .color(pal.status_warn),
+                                                            );
+                                                        }
+                                                        let exit_btn = egui::Button::new(
+                                                            egui::RichText::new(
+                                                                "Exit Stream Mode (F11 / Esc)",
+                                                            )
+                                                            .size(12.0)
+                                                            .color(pal.accent_text),
+                                                        )
+                                                        .fill(pal.accent);
+                                                        if ui
+                                                            .add(exit_btn)
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.clean_mode = false;
+                                                        }
+                                                    });
+                                                });
+                                        });
+                                exit_bar_hovered = area_resp.response.contains_pointer();
+                            }
+                        }
+
                         if self.privacy_shield {
                             ui.centered_and_justified(|ui| {
                                 egui::Frame::new()
@@ -1741,8 +1815,8 @@ impl AchlysSyncApp {
                                                 .size(12.5)
                                                 .color(pal.text_secondary),
                                             );
-                                            if !show_clean_stage {
-                                                ui.add_space(10.0);
+                                            ui.add_space(10.0);
+                                            ui.horizontal(|ui| {
                                                 if ui
                                                     .button("Resume Video")
                                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1750,7 +1824,17 @@ impl AchlysSyncApp {
                                                 {
                                                     self.privacy_shield = false;
                                                 }
-                                            }
+                                                if show_clean_stage
+                                                    && ui
+                                                        .button("Exit Stream Mode")
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    self.clean_mode = false;
+                                                }
+                                            });
                                         });
                                     });
                             });
@@ -1772,15 +1856,17 @@ impl AchlysSyncApp {
                                 ui.scope_id().with("mirror_surface"),
                                 egui::Sense::click_and_drag(),
                             );
-                            if response.hovered() {
+                            if response.hovered() && !exit_bar_hovered {
                                 ctx.set_cursor_icon(if self.input_locked {
                                     egui::CursorIcon::Default
                                 } else {
                                     egui::CursorIcon::PointingHand
                                 });
                             }
-                            if let Some(ref mut ctrl) = self.input_controller {
-                                ctrl.handle_viewer_input(ui, &response, content, aw, ah);
+                            if !exit_bar_hovered {
+                                if let Some(ref mut ctrl) = self.input_controller {
+                                    ctrl.handle_viewer_input(ui, &response, content, aw, ah);
+                                }
                             }
                         } else {
                             ui.centered_and_justified(|ui| {
@@ -1932,9 +2018,10 @@ impl AchlysSyncApp {
         pal: &Palette,
         session_snap: &SessionSnapshot,
     ) {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Back")
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Back")
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
@@ -2045,12 +2132,15 @@ impl AchlysSyncApp {
             }
 
             if ui
-                .button("OBS Clean (F11)")
-                .on_hover_text("Hide panels for clean OBS Window Capture (press F11 to restore)")
+                .button("Stream Mode (F11)")
+                .on_hover_text(
+                    "Hide panels for clean OBS capture (Exit: Esc, F11, Ctrl+Shift+F, or hover top-right)",
+                )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
                 self.clean_mode = true;
+                self.clean_mode_entered_at = Instant::now();
             }
 
             if session_snap.metrics.video_width > 0
@@ -2164,49 +2254,86 @@ impl AchlysSyncApp {
                 if vol_resp.drag_stopped() {
                     self.settings.save();
                 }
+            }
+        });
 
-                if let Some(ref note) = session_snap.metrics.audio_note {
-                    ui.colored_label(pal.status_warn, note);
-                } else if session_snap.metrics.audio_active {
-                    let audio_tag = if session_snap.metrics.multi_link_active {
-                        "Audio live (Wi-Fi)"
-                    } else {
-                        "Audio live"
-                    };
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(2.0);
+
+        let audio_status = if !self.settings.audio_enabled {
+            Some((pal.text_secondary, "Audio off".to_string()))
+        } else if let Some(ref note) = session_snap.metrics.audio_note {
+            Some((pal.status_warn, note.clone()))
+        } else if session_snap.metrics.audio_active {
+            let audio_tag = if session_snap.metrics.multi_link_active {
+                "Audio live (Wi-Fi)".to_string()
+            } else {
+                "Audio live".to_string()
+            };
+            Some((pal.status_ok, audio_tag))
+        } else {
+            None
+        };
+
+        let telemetry = if session_snap.metrics.video_width > 0 {
+            let codec_short = if session_snap.metrics.video_codec_label.contains("265") {
+                "H.265"
+            } else {
+                "H.264"
+            };
+            let link_label = if session_snap.metrics.multi_link_active {
+                "USB Video + Wi-Fi Audio"
+            } else {
+                session_snap.metrics.transport_type.label()
+            };
+            format!(
+                "{}x{} | {:.1} FPS | {:.1} ms | {} | {} | {}",
+                session_snap.metrics.video_width,
+                session_snap.metrics.video_height,
+                session_snap.metrics.fps,
+                session_snap.metrics.decode_latency_ms,
+                codec_short,
+                session_snap.metrics.decoder_backend,
+                link_label,
+            )
+        } else {
+            "Waiting for stream telemetry".into()
+        };
+
+        // Keep telemetry on its own dedicated bottom row so FPS/codec never overlap buttons.
+        let avail_w = ui.available_width();
+        let short_audio = audio_status.as_ref().is_none_or(|(_, s)| s.len() <= 32);
+        if avail_w >= 620.0 && short_audio {
+            ui.horizontal(|ui| {
+                if let Some((col, msg)) = &audio_status {
+                    ui.label(egui::RichText::new(msg).size(11.5).color(*col));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new(audio_tag)
-                            .size(11.5)
-                            .color(pal.status_ok),
+                        egui::RichText::new(&telemetry)
+                            .size(12.0)
+                            .color(pal.text_secondary),
+                    );
+                });
+            });
+        } else {
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&telemetry)
+                            .size(12.0)
+                            .color(pal.text_secondary),
+                    )
+                    .wrap(),
+                );
+                if let Some((col, msg)) = &audio_status {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(msg).size(11.5).color(*col)).wrap(),
                     );
                 }
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let res_text = if session_snap.metrics.video_width > 0 {
-                    let link_label = if session_snap.metrics.multi_link_active {
-                        "USB Video + Wi-Fi Audio"
-                    } else {
-                        session_snap.metrics.transport_type.label()
-                    };
-                    format!(
-                        "{}x{} | {:.1} FPS | {:.1} ms | {} | {} | {}",
-                        session_snap.metrics.video_width,
-                        session_snap.metrics.video_height,
-                        session_snap.metrics.fps,
-                        session_snap.metrics.decode_latency_ms,
-                        session_snap.metrics.video_codec_label,
-                        session_snap.metrics.decoder_backend,
-                        link_label,
-                    )
-                } else {
-                    "Waiting for stream telemetry".into()
-                };
-                ui.label(
-                    egui::RichText::new(res_text)
-                        .size(12.0)
-                        .color(pal.text_secondary),
-                );
             });
+        }
         });
     }
 

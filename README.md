@@ -22,7 +22,7 @@ Native Windows 10/11 (x86_64) desktop application for low-latency Android screen
 - `src/input/` : Aspect-ratio viewer mapping, input lock mode, display power/clipboard/reset controls, and non-blocking mouse/touch/keyboard forwarding
 - `src/audio/` : Optional Opus stream decoding and `cpal` Windows audio output
 - `src/state/` : Single active session lifecycle, concurrent USB + Wi-Fi Dual-Link Offload + link failover, deterministic cleanup, and quality presets
-- `assets/` : Achlys Sync app icon assets (`.ico` + `.png` + `.rgba`)
+- `assets/` : Achlys Sync app icon assets (`.ico` + `.rgba`)
 - `resources/` : Bundled ADB, pinned `scrcpy-server` (`5.0.1`), and FFmpeg runtime libraries
 
 ## Building from Source (Windows 10/11 x64)

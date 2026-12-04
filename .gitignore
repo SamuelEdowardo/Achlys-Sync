@@ -9,3 +9,11 @@
 /resources/adb/*.dll
 /resources/ffmpeg/*.dll
 /resources/scrcpy-server
+
+# Internal workspace rules, specs/archives, raw PNGs, and unused FFmpeg headers
+/AGENTS.md
+/docs/
+/assets/*.png
+/vendor/ffmpeg/include/libavdevice/
+/vendor/ffmpeg/include/libavfilter/
+/vendor/ffmpeg/include/libavformat/

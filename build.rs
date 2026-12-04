@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=src/mirror/ffmpeg_bridge.c");
+    println!("cargo:rerun-if-changed=src/adb/bt_bridge.c");
     println!("cargo:rerun-if-changed=vendor/ffmpeg/include");
     println!("cargo:rerun-if-changed=assets/achlys-sync.ico");
     println!("cargo:rerun-if-env-changed=FFMPEG_INCLUDE_DIR");
@@ -21,6 +22,7 @@ fn main() {
     let mut build = cc::Build::new();
     build
         .file("src/mirror/ffmpeg_bridge.c")
+        .file("src/adb/bt_bridge.c")
         .include(&include_dir)
         .warnings(true);
 

@@ -1,4 +1,5 @@
-use crate::mirror::video::VideoEvent;
+use crate::mirror::protocol::CODEC_ID_H265;
+use crate::mirror::video::{PacketPool, VideoEvent};
 use crate::state::{AppError, AppResult, HwDecodeMode};
 use egui::{Color32, ColorImage};
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -6,6 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
+
+const MAX_SPARE_FRAMES: usize = 4;
 
 #[repr(C)]
 struct RmVideoDecoder {
@@ -27,6 +30,7 @@ type CommitCallback =
 extern "C" {
     fn rm_ffmpeg_init(err_buf: *mut c_char, err_len: c_int) -> c_int;
     fn rm_video_decoder_create(
+        is_hevc: c_int,
         prefer_hw: c_int,
         err_buf: *mut c_char,
         err_len: c_int,
@@ -56,7 +60,7 @@ pub fn verify_ffmpeg_runtime() -> AppResult<()> {
 }
 
 pub struct DecodedFrame {
-    pub image: ColorImage,
+    pub image: Arc<ColorImage>,
     pub width: u32,
     pub height: u32,
     pub seq: u64,
@@ -64,15 +68,15 @@ pub struct DecodedFrame {
     pub backend_label: &'static str,
 }
 
-/// Single-slot latest-frame exchange with buffer recycling.
-/// Older unrendered frames are dropped immediately and their pixel allocation is reused.
+/// Latest-frame exchange with bounded zero-allocation `Arc<ColorImage>` buffer recycling.
+/// Older unrendered frames are dropped immediately and GPU-finished buffers return for reuse.
 pub struct LatestFrameSlot {
     inner: Mutex<LatestSlotInner>,
 }
 
 struct LatestSlotInner {
     ready: Option<DecodedFrame>,
-    spare: Option<ColorImage>,
+    spares: Vec<ColorImage>,
     next_seq: u64,
 }
 
@@ -81,7 +85,7 @@ impl LatestFrameSlot {
         Self {
             inner: Mutex::new(LatestSlotInner {
                 ready: None,
-                spare: None,
+                spares: Vec::with_capacity(MAX_SPARE_FRAMES),
                 next_seq: 1,
             }),
         }
@@ -90,18 +94,33 @@ impl LatestFrameSlot {
     pub fn clear(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.ready = None;
+            guard.spares.clear();
+        }
+    }
+
+    pub fn return_spare(&self, img: ColorImage) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.spares.len() < MAX_SPARE_FRAMES {
+            guard.spares.push(img);
         }
     }
 
     pub fn take_spare_or_alloc(&self, width: usize, height: usize) -> ColorImage {
-        let img = {
+        let matched = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.spare.take()
+            let idx = guard
+                .spares
+                .iter()
+                .rposition(|img| img.resolution() == [width, height]);
+            match idx {
+                Some(i) => Some(guard.spares.swap_remove(i)),
+                None => {
+                    guard.spares.clear();
+                    None
+                }
+            }
         };
-        match img {
-            Some(existing) if existing.resolution() == [width, height] => existing,
-            _ => ColorImage::filled([width, height], Color32::BLACK),
-        }
+        matched.unwrap_or_else(|| ColorImage::filled([width, height], Color32::BLACK))
     }
 
     pub fn publish(
@@ -116,12 +135,15 @@ impl LatestFrameSlot {
         let seq = guard.next_seq;
         guard.next_seq += 1;
 
-        // If the renderer has not consumed the previous frame yet, drop it and recycle its buffer.
         if let Some(dropped) = guard.ready.take() {
-            guard.spare = Some(dropped.image);
+            if let Ok(unwrapped) = Arc::try_unwrap(dropped.image) {
+                if guard.spares.len() < MAX_SPARE_FRAMES {
+                    guard.spares.push(unwrapped);
+                }
+            }
         }
         guard.ready = Some(DecodedFrame {
-            image,
+            image: Arc::new(image),
             width,
             height,
             seq,
@@ -130,7 +152,7 @@ impl LatestFrameSlot {
         });
     }
 
-    /// Pops the latest frame if its sequence exceeds `last_seq`, returning the previous buffer for reuse.
+    /// Pops the latest frame if its sequence exceeds `last_seq`, returning finished allocations for reuse.
     pub fn take_if_newer(
         &self,
         last_seq: u64,
@@ -138,7 +160,9 @@ impl LatestFrameSlot {
     ) -> Option<DecodedFrame> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buf) = recycle {
-            guard.spare = Some(buf);
+            if guard.spares.len() < MAX_SPARE_FRAMES {
+                guard.spares.push(buf);
+            }
         }
         if let Some(ref ready) = guard.ready {
             if ready.seq > last_seq {
@@ -228,10 +252,11 @@ struct FfmpegVideoDecoder {
 unsafe impl Send for FfmpegVideoDecoder {}
 
 impl FfmpegVideoDecoder {
-    fn new(prefer_hw: bool) -> AppResult<Self> {
+    fn new(is_hevc: bool, prefer_hw: bool) -> AppResult<Self> {
         let mut err_buf = [0 as c_char; 256];
         let ptr = unsafe {
             rm_video_decoder_create(
+                if is_hevc { 1 } else { 0 },
                 if prefer_hw { 1 } else { 0 },
                 err_buf.as_mut_ptr(),
                 err_buf.len() as c_int,
@@ -284,13 +309,13 @@ impl VideoDecoderRunner {
     pub fn run_blocking(
         mut rx: mpsc::Receiver<VideoEvent>,
         slot: Arc<LatestFrameSlot>,
+        pool: Arc<PacketPool>,
         egui_ctx: egui::Context,
         hw_mode: HwDecodeMode,
         mut on_metrics: impl FnMut(u32, u32, f32, f32, &'static str) + Send + 'static,
     ) -> AppResult<()> {
         let prefer_hw = hw_mode == HwDecodeMode::Automatic;
-        let mut decoder = FfmpegVideoDecoder::new(prefer_hw)?;
-        info!("H.264 decoder initialized (hw_type={})", decoder.hw_type());
+        let mut decoder: Option<FfmpegVideoDecoder> = None;
 
         let mut fps_window_start = Instant::now();
         let mut fps_frames = 0u32;
@@ -301,7 +326,7 @@ impl VideoDecoderRunner {
             egui_ctx,
             staging: None,
             packet_recv_at: Instant::now(),
-            hw_type: decoder.hw_type(),
+            hw_type: 0,
             on_frame_metrics: Box::new(move |w, h, latency_ms, backend| {
                 fps_frames += 1;
                 let elapsed = fps_window_start.elapsed().as_secs_f32();
@@ -316,6 +341,17 @@ impl VideoDecoderRunner {
 
         while let Some(event) = rx.blocking_recv() {
             match event {
+                VideoEvent::Codec(codec_id) => {
+                    let is_hevc = codec_id == CODEC_ID_H265;
+                    let dec = FfmpegVideoDecoder::new(is_hevc, prefer_hw)?;
+                    cb_state.hw_type = dec.hw_type();
+                    info!(
+                        "{} decoder initialized (hw_type={})",
+                        if is_hevc { "H.265" } else { "H.264" },
+                        cb_state.hw_type
+                    );
+                    decoder = Some(dec);
+                }
                 VideoEvent::SessionChanged(meta) => {
                     info!(
                         "Decoder observed stream session change: {}x{}",
@@ -323,11 +359,18 @@ impl VideoDecoderRunner {
                     );
                 }
                 VideoEvent::Packet(pkt) => {
-                    // Drain stale backlog only if the queue backed up to a keyframe.
-                    cb_state.packet_recv_at = pkt.recv_at;
-                    if let Err(err) = decoder.decode(&pkt.data, &mut cb_state) {
-                        warn!("H.264 packet decode warning: {}", err);
+                    if decoder.is_none() {
+                        let dec = FfmpegVideoDecoder::new(false, prefer_hw)?;
+                        cb_state.hw_type = dec.hw_type();
+                        decoder = Some(dec);
                     }
+                    cb_state.packet_recv_at = pkt.recv_at;
+                    if let Some(ref mut dec) = decoder {
+                        if let Err(err) = dec.decode(&pkt.data, &mut cb_state) {
+                            warn!("Video packet decode warning: {}", err);
+                        }
+                    }
+                    pool.give(pkt.data);
                 }
             }
         }

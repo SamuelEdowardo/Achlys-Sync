@@ -3,10 +3,10 @@ use crate::audio::AudioPipeline;
 use crate::input::controller::run_input_router;
 use crate::mirror::decoder::LatestFrameSlot;
 use crate::mirror::protocol::ControlMessage;
-use crate::mirror::server::{launch_server, ServerHandle, ServerLaunchConfig};
-use crate::mirror::video::{VideoEvent, VideoReceiver};
+use crate::mirror::server::{launch_server, ServerHandle, ServerLaunchConfig, StreamScope};
+use crate::mirror::video::{PacketPool, VideoEvent, VideoReceiver};
 use crate::mirror::VideoDecoderRunner;
-use crate::state::{AppError, MirrorSettings};
+use crate::state::{AppError, ConnectionPreference, MirrorSettings};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,6 +35,10 @@ pub struct SessionMetrics {
     pub device_name: String,
     pub serial: String,
     pub transport_type: ConnectionType,
+    pub video_transport: Option<ConnectionType>,
+    pub audio_transport: Option<ConnectionType>,
+    pub multi_link_active: bool,
+    pub video_codec_label: String,
     pub video_width: u32,
     pub video_height: u32,
     pub fps: f32,
@@ -50,6 +54,10 @@ impl Default for SessionMetrics {
             device_name: String::new(),
             serial: String::new(),
             transport_type: ConnectionType::Usb,
+            video_transport: None,
+            audio_transport: None,
+            multi_link_active: false,
+            video_codec_label: String::from("H.264 (AVC)"),
             video_width: 0,
             video_height: 0,
             fps: 0.0,
@@ -85,6 +93,7 @@ struct ActiveSession {
     cancel_tx: watch::Sender<bool>,
     control_tx: mpsc::Sender<ControlMessage>,
     failover_tx: watch::Sender<Option<String>>,
+    offload_tx: watch::Sender<Option<String>>,
     cmd_tx: mpsc::Sender<SessionCommand>,
     coordinator_task: JoinHandle<()>,
 }
@@ -135,6 +144,12 @@ impl SessionManager {
         }
     }
 
+    pub fn update_offload_serial(&self, offload: Option<String>) {
+        if let Some(ref active) = self.active {
+            let _ = active.offload_tx.send(offload);
+        }
+    }
+
     pub fn switch_transport(&self, target_serial: String) {
         if let Some(ref active) = self.active {
             let _ = active.cmd_tx.try_send(SessionCommand::SwitchTransport(target_serial));
@@ -174,6 +189,7 @@ impl SessionManager {
         serial: String,
         initial_device_name: String,
         fallback_serial: Option<String>,
+        audio_offload_serial: Option<String>,
         settings: MirrorSettings,
         egui_ctx: egui::Context,
     ) {
@@ -185,6 +201,7 @@ impl SessionManager {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (control_tx, control_rx) = mpsc::channel::<ControlMessage>(CONTROL_CHANNEL_CAP);
         let (failover_tx, failover_rx) = watch::channel(fallback_serial);
+        let (offload_tx, offload_rx) = watch::channel(audio_offload_serial);
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(SWITCH_CHANNEL_CAP);
 
         let transport_type = ConnectionType::from_serial(&serial);
@@ -197,6 +214,7 @@ impl SessionManager {
                 device_name: initial_device_name,
                 serial: serial.clone(),
                 transport_type,
+                video_codec_label: settings.video_codec.label().to_string(),
                 ..Default::default()
             },
         };
@@ -219,6 +237,7 @@ impl SessionManager {
                 snapshot_tx,
                 cancel_rx,
                 failover_rx,
+                offload_rx,
                 cmd_rx,
                 control_rx,
                 volume_bits,
@@ -231,6 +250,7 @@ impl SessionManager {
             cancel_tx,
             control_tx,
             failover_tx,
+            offload_tx,
             cmd_tx,
             coordinator_task,
         });
@@ -290,6 +310,7 @@ async fn run_session_lifecycle(
     snapshot_tx: watch::Sender<SessionSnapshot>,
     mut cancel_rx: watch::Receiver<bool>,
     failover_rx: watch::Receiver<Option<String>>,
+    offload_rx: watch::Receiver<Option<String>>,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     control_rx: mpsc::Receiver<ControlMessage>,
     volume_bits: Arc<AtomicU32>,
@@ -303,8 +324,10 @@ async fn run_session_lifecycle(
         })
     };
 
+    let packet_pool = PacketPool::new();
     let mut current_serial = initial_serial;
     let mut failover_attempted = false;
+    let mut skip_offload_once = false;
 
     let final_error: Option<AppError> = loop {
         if *cancel_rx.borrow() {
@@ -312,21 +335,53 @@ async fn run_session_lifecycle(
         }
 
         let current_transport = ConnectionType::from_serial(&current_serial);
+        let offload_target = if !skip_offload_once
+            && settings.multi_link_offload
+            && settings.connection_preference == ConnectionPreference::Any
+            && settings.audio_enabled
+            && current_transport == ConnectionType::Usb
+        {
+            offload_rx
+                .borrow()
+                .as_ref()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.as_str() != current_serial
+                        && ConnectionType::from_serial(s) == ConnectionType::Wifi
+                })
+                .cloned()
+        } else {
+            None
+        };
+        skip_offload_once = false;
+
+        let primary_scope = if offload_target.is_some() {
+            StreamScope::VideoControlOnly
+        } else {
+            StreamScope::Full
+        };
+
         snapshot_tx.send_modify(|s| {
             s.metrics.serial = current_serial.clone();
             s.metrics.transport_type = current_transport;
+            s.metrics.video_transport = None;
+            s.metrics.audio_transport = None;
+            s.metrics.multi_link_active = false;
+            s.metrics.video_codec_label = settings.video_codec.label().to_string();
             s.metrics.audio_active = false;
             s.metrics.audio_note = None;
-            s.phase = SessionPhase::Starting(format!(
-                "Starting {} mirror stream...",
-                current_transport.label()
-            ));
+            s.phase = SessionPhase::Starting(if primary_scope == StreamScope::VideoControlOnly {
+                "Starting USB video + control (Dual-Link Offload)...".into()
+            } else {
+                format!("Starting {} mirror stream...", current_transport.label())
+            });
         });
         egui_ctx.request_repaint();
 
         let launch_cfg = ServerLaunchConfig {
             serial: current_serial.clone(),
             settings: settings.clone(),
+            scope: primary_scope,
         };
 
         let streams = tokio::select! {
@@ -366,30 +421,118 @@ async fn run_session_lifecycle(
             }
         };
 
+        let device_name = streams.device_name;
+        let video_stream = streams
+            .video
+            .expect("Primary scrcpy launch must provide a video stream");
+        let control_stream = streams
+            .control
+            .expect("Primary scrcpy launch must provide a control stream");
         let mut server_handle: ServerHandle = streams.handle;
+        let mut audio_sock = streams.audio;
+        let mut companion_handle: Option<ServerHandle> = None;
+        let mut active_audio_transport = audio_sock.as_ref().map(|_| current_transport);
+        let mut multi_link_active = false;
+
+        if primary_scope == StreamScope::VideoControlOnly {
+            if let Some(wifi_serial) = offload_target {
+                update_phase_and_repaint(
+                    &snapshot_tx,
+                    &egui_ctx,
+                    SessionPhase::Starting(
+                        "USB video active, linking Wi-Fi audio offload...".into(),
+                    ),
+                );
+                let audio_cfg = ServerLaunchConfig {
+                    serial: wifi_serial.clone(),
+                    settings: settings.clone(),
+                    scope: StreamScope::AudioOnly,
+                };
+                enum OffloadInit {
+                    Cancelled,
+                    Switch(String),
+                    Reload(MirrorSettings),
+                    Ready(Result<crate::mirror::server::ServerStreams, AppError>),
+                }
+                let offload_init = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => OffloadInit::Cancelled,
+                    maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                        Some(SessionCommand::SwitchTransport(t)) => OffloadInit::Switch(t),
+                        Some(SessionCommand::ReloadSettings(s)) => OffloadInit::Reload(s),
+                        None => OffloadInit::Cancelled,
+                    },
+                    res = launch_server(&adb, &audio_cfg) => OffloadInit::Ready(res),
+                };
+                match offload_init {
+                    OffloadInit::Cancelled => {
+                        server_handle.shutdown().await;
+                        break None;
+                    }
+                    OffloadInit::Switch(t) => {
+                        server_handle.shutdown().await;
+                        current_serial = t;
+                        failover_attempted = false;
+                        continue;
+                    }
+                    OffloadInit::Reload(new_settings) => {
+                        server_handle.shutdown().await;
+                        settings = new_settings;
+                        failover_attempted = false;
+                        continue;
+                    }
+                    OffloadInit::Ready(Ok(audio_streams)) => {
+                        info!(
+                            "Dual-Link Offload active: Video+Control on USB ({}), Audio on Wi-Fi ({})",
+                            current_serial, wifi_serial
+                        );
+                        companion_handle = Some(audio_streams.handle);
+                        audio_sock = audio_streams.audio;
+                        active_audio_transport = Some(ConnectionType::Wifi);
+                        multi_link_active = audio_sock.is_some();
+                    }
+                    OffloadInit::Ready(Err(err)) => {
+                        warn!(
+                            "Wi-Fi audio offload failed ({}); falling back to single-link USB audio",
+                            err
+                        );
+                        server_handle.shutdown().await;
+                        skip_offload_once = true;
+                        continue;
+                    }
+                }
+            }
+        }
+
         let attempt_started = Instant::now();
 
         snapshot_tx.send_modify(|s| {
             s.phase = SessionPhase::Active;
             s.metrics.serial = current_serial.clone();
             s.metrics.transport_type = current_transport;
-            if !streams.device_name.is_empty() {
-                s.metrics.device_name = streams.device_name.clone();
+            s.metrics.video_transport = Some(current_transport);
+            s.metrics.audio_transport = active_audio_transport;
+            s.metrics.multi_link_active = multi_link_active;
+            s.metrics.video_codec_label = settings.video_codec.label().to_string();
+            if !device_name.is_empty() {
+                s.metrics.device_name = device_name.clone();
             }
         });
         egui_ctx.request_repaint();
 
-        let _ = input_socket_tx.send(Some(streams.control)).await;
+        let _ = input_socket_tx.send(Some(control_stream)).await;
 
         let (video_tx, video_rx) = mpsc::channel::<VideoEvent>(VIDEO_PACKET_CHANNEL_CAP);
         let video_task = {
             let cancel_rx = cancel_rx.clone();
-            tokio::spawn(async move { VideoReceiver::run(streams.video, video_tx, cancel_rx).await })
+            let pool = Arc::clone(&packet_pool);
+            tokio::spawn(async move { VideoReceiver::run(video_stream, video_tx, pool, cancel_rx).await })
         };
         let video_abort = video_task.abort_handle();
 
         let decoder_task = {
             let latest_frame = Arc::clone(&latest_frame);
+            let pool = Arc::clone(&packet_pool);
             let egui_ctx = egui_ctx.clone();
             let snapshot_tx = snapshot_tx.clone();
             let hw_mode = settings.hw_decode;
@@ -397,6 +540,7 @@ async fn run_session_lifecycle(
                 VideoDecoderRunner::run_blocking(
                     video_rx,
                     latest_frame,
+                    pool,
                     egui_ctx,
                     hw_mode,
                     move |w, h, fps, latency_ms, backend| {
@@ -415,7 +559,7 @@ async fn run_session_lifecycle(
         };
         let decoder_abort = decoder_task.abort_handle();
 
-        let audio_task = if let Some(audio_stream) = streams.audio {
+        let audio_task = if let Some(audio_stream) = audio_sock {
             let cancel_rx = cancel_rx.clone();
             let snapshot_tx = snapshot_tx.clone();
             let egui_ctx = egui_ctx.clone();
@@ -425,6 +569,12 @@ async fn run_session_lifecycle(
                 AudioPipeline::run(audio_stream, volume_bits, muted, cancel_rx, move |active, note| {
                     snapshot_tx.send_modify(|s| {
                         s.metrics.audio_active = active;
+                        if !active {
+                            s.metrics.multi_link_active = false;
+                            if note.is_some() {
+                                s.metrics.audio_transport = None;
+                            }
+                        }
                         s.metrics.audio_note = note;
                     });
                     egui_ctx.request_repaint();
@@ -477,6 +627,9 @@ async fn run_session_lifecycle(
         decoder_abort.abort();
         if let Some(at) = audio_task {
             at.abort();
+        }
+        if let Some(mut companion) = companion_handle {
+            companion.shutdown().await;
         }
         server_handle.shutdown().await;
 

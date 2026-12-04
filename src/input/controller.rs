@@ -114,7 +114,9 @@ pub struct InputController {
     primary_down: bool,
     secondary_down: bool,
     touch_simulation: bool,
+    input_locked: bool,
     last_android_pos: Option<(i32, i32)>,
+    last_screen_size: (u16, u16),
 }
 
 impl InputController {
@@ -124,12 +126,63 @@ impl InputController {
             primary_down: false,
             secondary_down: false,
             touch_simulation: true,
+            input_locked: false,
             last_android_pos: None,
+            last_screen_size: (1, 1),
         }
     }
 
     pub fn set_touch_simulation(&mut self, enabled: bool) {
         self.touch_simulation = enabled;
+    }
+
+    pub fn set_input_locked(&mut self, locked: bool) {
+        if locked && !self.input_locked && self.primary_down {
+            let (ax, ay) = self.last_android_pos.unwrap_or((0, 0));
+            let (sw, sh) = self.last_screen_size;
+            let pointer_id = if self.touch_simulation {
+                POINTER_ID_GENERIC_FINGER
+            } else {
+                POINTER_ID_MOUSE
+            };
+            self.send(ControlMessage::InjectTouch {
+                action: motion_action::UP,
+                pointer_id,
+                x: ax,
+                y: ay,
+                screen_width: sw,
+                screen_height: sh,
+                pressure: 0.0,
+                action_button: 0,
+                buttons: 0,
+            });
+            self.primary_down = false;
+        }
+        self.input_locked = locked;
+    }
+
+    pub fn is_input_locked(&self) -> bool {
+        self.input_locked
+    }
+
+    pub fn trigger_display_power(&self, on: bool) {
+        self.send(ControlMessage::SetDisplayPower { on });
+    }
+
+    pub fn trigger_reset_video(&self) {
+        self.send(ControlMessage::ResetVideo);
+    }
+
+    pub fn trigger_set_clipboard(&self, text: String, paste: bool) {
+        let seq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64;
+        self.send(ControlMessage::SetClipboard {
+            sequence: seq,
+            paste,
+            text,
+        });
     }
 
     fn send(&self, msg: ControlMessage) {
@@ -195,6 +248,11 @@ impl InputController {
         }
         let sw = android_w.min(u16::MAX as u32) as u16;
         let sh = android_h.min(u16::MAX as u32) as u16;
+        self.last_screen_size = (sw, sh);
+
+        if self.input_locked {
+            return;
+        }
 
         let pointer_id = if self.touch_simulation {
             POINTER_ID_GENERIC_FINGER

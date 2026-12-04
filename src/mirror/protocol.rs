@@ -5,6 +5,7 @@ pub const DEVICE_NAME_FIELD_LENGTH: usize = 64;
 pub const PACKET_HEADER_SIZE: usize = 12;
 
 pub const CODEC_ID_H264: u32 = 0x6832_3634; // "h264"
+pub const CODEC_ID_H265: u32 = 0x6832_3635; // "h265"
 pub const CODEC_ID_OPUS: u32 = 0x6f70_7573; // "opus"
 
 pub const SC_PACKET_FLAG_CONFIG: u64 = 1 << 62;
@@ -15,6 +16,7 @@ pub const POINTER_ID_MOUSE: u64 = u64::MAX; // -1
 pub const POINTER_ID_GENERIC_FINGER: u64 = u64::MAX - 1; // -2
 
 pub const CONTROL_MSG_INJECT_TEXT_MAX_LENGTH: usize = 300;
+pub const CONTROL_MSG_CLIPBOARD_TEXT_MAX_LENGTH: usize = (1 << 18) - 14;
 pub const MAX_MEDIA_PACKET_SIZE: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +165,16 @@ pub enum ControlMessage {
     BackOrScreenOn {
         action: u8,
     },
+    SetClipboard {
+        sequence: u64,
+        paste: bool,
+        text: String,
+    },
+    SetDisplayPower {
+        on: bool,
+    },
     RotateDevice,
+    ResetVideo,
 }
 
 impl ControlMessage {
@@ -244,8 +255,27 @@ impl ControlMessage {
                 out.push(4);
                 out.push(*action);
             }
+            Self::SetClipboard {
+                sequence,
+                paste,
+                text,
+            } => {
+                let truncated = truncate_utf8_bytes(text, CONTROL_MSG_CLIPBOARD_TEXT_MAX_LENGTH);
+                out.push(9);
+                out.extend_from_slice(&sequence.to_be_bytes());
+                out.push(u8::from(*paste));
+                out.extend_from_slice(&(truncated.len() as u32).to_be_bytes());
+                out.extend_from_slice(truncated);
+            }
+            Self::SetDisplayPower { on } => {
+                out.push(10);
+                out.push(u8::from(*on));
+            }
             Self::RotateDevice => {
                 out.push(11);
+            }
+            Self::ResetVideo => {
+                out.push(17);
             }
         }
     }

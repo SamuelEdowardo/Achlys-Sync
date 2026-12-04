@@ -3,8 +3,9 @@ use achlys_sync::adb::connection::{
     validate_serial,
 };
 use achlys_sync::adb::discovery::{
-    group_logical_devices, parse_adb_devices_output, parse_adb_mdns_services,
-    parse_android_wlan_ip, parse_wm_size, ConnectionType, DeviceAuthState, MdnsServiceKind,
+    group_logical_devices, parse_adb_devices_output, parse_adb_devices_with_bt_pan,
+    parse_adb_mdns_services, parse_android_bt_pan_ip, parse_android_wlan_ip, parse_wm_size,
+    query_windows_bluetooth_devices, ConnectionType, DeviceAuthState, MdnsServiceKind,
     PreferredTransport,
 };
 use achlys_sync::input::controller::{
@@ -14,13 +15,17 @@ use achlys_sync::input::controller::{
 use achlys_sync::mirror::decoder::{verify_ffmpeg_runtime, LatestFrameSlot};
 use achlys_sync::mirror::protocol::{
     decode_device_name, key_action, motion_action, motion_buttons, parse_packet_header,
-    ConfigPacketMerger, ControlMessage, PacketHeader, DEVICE_NAME_FIELD_LENGTH, POINTER_ID_MOUSE,
-    SC_PACKET_FLAG_CONFIG, SC_PACKET_FLAG_KEY_FRAME,
+    ConfigPacketMerger, ControlMessage, PacketHeader, CODEC_ID_H264, CODEC_ID_H265,
+    DEVICE_NAME_FIELD_LENGTH, POINTER_ID_MOUSE, SC_PACKET_FLAG_CONFIG, SC_PACKET_FLAG_KEY_FRAME,
 };
 use achlys_sync::mirror::server::locate_scrcpy_server;
+use achlys_sync::mirror::video::PacketPool;
 use achlys_sync::state::{
-    BitrateMode, ConnectionPreference, MirrorSettings, ResolutionPreset,
+    BitrateMode, CaptureOrientationMode, ConnectionPreference, MirrorSettings, QualityPreset,
+    ResolutionPreset, VideoCodecMode,
 };
+use std::collections::HashSet;
+use std::sync::Arc;
 
 #[test]
 fn test_scrcpy_v5_session_and_media_headers() {
@@ -263,8 +268,9 @@ fn test_latest_frame_slot_drops_stale_frames() {
     assert_eq!(latest.seq, 3);
     assert_eq!(latest.image.pixels()[0].r(), 3);
 
-    // No newer frame should remain after consuming seq 3.
-    assert!(slot.take_if_newer(latest.seq, Some(latest.image)).is_none());
+    // Unwrap sole Arc owner and recycle buffer cleanly; no newer frame should remain.
+    let raw_spare = Arc::try_unwrap(latest.image).expect("test owns sole Arc<ColorImage>");
+    assert!(slot.take_if_newer(latest.seq, Some(raw_spare)).is_none());
 }
 
 #[test]
@@ -277,8 +283,19 @@ fn test_settings_validation() {
     assert!(!s.audio_dup);
     assert!(!s.audio_muted);
     assert_eq!(s.audio_volume, 1.0);
-    assert_eq!(s.config_version, 1);
+    assert_eq!(s.config_version, 2);
+    assert!(s.multi_link_offload);
     assert!(s.validate().is_ok());
+
+    s.apply_preset(QualityPreset::Pro120);
+    assert_eq!(s.resolution, ResolutionPreset::Max1080p);
+    assert_eq!(s.fps, 120);
+    assert_eq!(s.bitrate, BitrateMode::ManualMbps(14));
+    assert!(s.validate().is_ok());
+
+    assert_eq!(VideoCodecMode::H265.scrcpy_arg_value(), "h265");
+    assert!(VideoCodecMode::H265.is_hevc());
+    assert_eq!(CaptureOrientationMode::LockLandscape.scrcpy_arg(), Some("@90"));
 
     s.fps = 0;
     assert!(s.validate().is_err());
@@ -288,7 +305,7 @@ fn test_settings_validation() {
 }
 
 #[test]
-fn test_zero_ip_mdns_and_hybrid_usb_wifi_grouping() {
+fn test_zero_ip_mdns_and_trilink_usb_wifi_bt_grouping() {
     let raw_mdns = "\
 List of discovered mdns services
 adb-R58N1234ABC-q9w8e7\t_adb-tls-connect._tcp\t192.168.1.42:41235
@@ -309,34 +326,53 @@ adb-R58N1234ABC\t_adb._tcp\t192.168.1.42:5555
     let route_out = "\
 10.0.0.0/8 dev rmnet_data0 proto kernel scope link src 10.120.5.3
 192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.42
+192.168.44.0/24 dev bt-pan proto kernel scope link src 192.168.44.1
 ";
     assert_eq!(
         parse_android_wlan_ip(route_out).as_deref(),
         Some("192.168.1.42")
     );
+    assert_eq!(
+        parse_android_bt_pan_ip(route_out).as_deref(),
+        Some("192.168.44.1")
+    );
 
-    let entries = parse_adb_devices_output(
+    let mut bt_set = HashSet::new();
+    bt_set.insert("192.168.44.1:5555".to_string());
+    let entries = parse_adb_devices_with_bt_pan(
         "\
 R58N1234ABC        device model:SM_A546E
 192.168.1.42:5555  device model:SM_A546E
+192.168.44.1:5555  device model:SM_A546E
 ",
+        &bt_set,
     );
     let with_hw = vec![
         (entries[0].clone(), Some("R58N1234ABC".to_string())),
         (entries[1].clone(), Some("R58N1234ABC".to_string())),
+        (entries[2].clone(), Some("R58N1234ABC".to_string())),
     ];
     let groups = group_logical_devices(&with_hw, ConnectionPreference::Any);
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].usb_serial.as_deref(), Some("R58N1234ABC"));
     assert_eq!(groups[0].wifi_serial.as_deref(), Some("192.168.1.42:5555"));
     assert_eq!(
-        groups[0].select_transport(PreferredTransport::AutoUsbFirst),
+        groups[0].bt_pan_serial.as_deref(),
+        Some("192.168.44.1:5555")
+    );
+    assert_eq!(
+        groups[0].select_transport(PreferredTransport::AutoFastestFirst),
         Some(("R58N1234ABC", ConnectionType::Usb))
     );
     assert_eq!(
         groups[0].select_transport(PreferredTransport::WifiFirst),
         Some(("192.168.1.42:5555", ConnectionType::Wifi))
     );
+    assert_eq!(
+        groups[0].select_transport(PreferredTransport::BluetoothPanFirst),
+        Some(("192.168.44.1:5555", ConnectionType::BluetoothPan))
+    );
+    let _legacy = parse_adb_devices_output("R58N1234ABC device");
 }
 
 #[test]
@@ -392,4 +428,45 @@ fn test_opus_decoder_and_cpal_output() {
         .await
         .unwrap();
     });
+}
+
+#[test]
+fn test_v02_control_messages_codecs_and_packet_pool() {
+    assert_eq!(CODEC_ID_H264, 0x6832_3634);
+    assert_eq!(CODEC_ID_H265, 0x6832_3635);
+
+    let mut buf = Vec::new();
+    ControlMessage::SetDisplayPower { on: false }.serialize(&mut buf);
+    assert_eq!(buf, vec![10, 0]);
+
+    ControlMessage::SetDisplayPower { on: true }.serialize(&mut buf);
+    assert_eq!(buf, vec![10, 1]);
+
+    ControlMessage::ResetVideo.serialize(&mut buf);
+    assert_eq!(buf, vec![17]);
+
+    ControlMessage::SetClipboard {
+        sequence: 0x0102_0304_0506_0708,
+        paste: true,
+        text: "halo".into(),
+    }
+    .serialize(&mut buf);
+    assert_eq!(buf.len(), 1 + 8 + 1 + 4 + 4);
+    assert_eq!(buf[0], 9);
+    assert_eq!(&buf[1..9], &0x0102_0304_0506_0708u64.to_be_bytes());
+    assert_eq!(buf[9], 1);
+    assert_eq!(&buf[10..14], &4u32.to_be_bytes());
+    assert_eq!(&buf[14..18], b"halo");
+
+    let pool = PacketPool::new();
+    let v1 = pool.take(1024);
+    let ptr1 = v1.as_ptr();
+    assert_eq!(v1.len(), 1024);
+    pool.give(v1);
+    let v2 = pool.take(512);
+    assert_eq!(v2.len(), 512);
+    assert_eq!(v2.as_ptr(), ptr1);
+    pool.give(v2);
+
+    let (_has_radio, _devices) = query_windows_bluetooth_devices();
 }

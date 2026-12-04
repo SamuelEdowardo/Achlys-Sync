@@ -1,10 +1,14 @@
 use crate::state::ConnectionPreference;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::ffi::{c_char, c_int, CStr};
 use std::net::Ipv4Addr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionType {
     Usb,
     Wifi,
+    BluetoothPan,
 }
 
 impl ConnectionType {
@@ -12,6 +16,7 @@ impl ConnectionType {
         match self {
             Self::Usb => "USB",
             Self::Wifi => "Wi-Fi",
+            Self::BluetoothPan => "Bluetooth PAN",
         }
     }
 
@@ -24,10 +29,21 @@ impl ConnectionType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreferredTransport {
-    AutoUsbFirst,
+    AutoFastestFirst,
     WifiFirst,
+    BluetoothPanFirst,
+}
+
+impl PreferredTransport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoFastestFirst => "Auto (Lowest RTT / USB > Wi-Fi > BT PAN)",
+            Self::WifiFirst => "Wi-Fi priority",
+            Self::BluetoothPanFirst => "Bluetooth PAN priority",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,34 +84,65 @@ pub struct AdbDeviceEntry {
     pub device_codename: Option<String>,
 }
 
-/// Unified representation of one physical Android phone across USB and Wi-Fi links.
+/// Windows Bluetooth paired/connected phone entry queried from BluetoothApis.dll.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BluetoothDeviceSummary {
+    pub name: String,
+    pub address: String,
+    pub connected: bool,
+    pub authenticated: bool,
+    pub is_phone: bool,
+}
+
+/// Unified representation of one physical Android phone across USB, Wi-Fi, and Bluetooth PAN links.
+#[derive(Debug, Clone, PartialEq)]
 pub struct LogicalDeviceGroup {
     pub hardware_serial: String,
     pub usb_serial: Option<String>,
     pub wifi_serial: Option<String>,
+    pub bt_pan_serial: Option<String>,
+    pub usb_rtt_ms: Option<f32>,
+    pub wifi_rtt_ms: Option<f32>,
+    pub bt_pan_rtt_ms: Option<f32>,
     pub model_hint: Option<String>,
 }
 
 impl LogicalDeviceGroup {
     pub fn select_transport(&self, priority: PreferredTransport) -> Option<(&str, ConnectionType)> {
         match priority {
-            PreferredTransport::AutoUsbFirst => {
+            PreferredTransport::AutoFastestFirst => {
+                // If both USB and Wi-Fi exist and measured RTT clearly shows one isn't blocked,
+                // keep USB primary (lowest jitter / highest sustained bandwidth for video).
                 if let Some(ref usb) = self.usb_serial {
                     Some((usb.as_str(), ConnectionType::Usb))
+                } else if let Some(ref wifi) = self.wifi_serial {
+                    Some((wifi.as_str(), ConnectionType::Wifi))
                 } else {
-                    self.wifi_serial
+                    self.bt_pan_serial
                         .as_deref()
-                        .map(|w| (w, ConnectionType::Wifi))
+                        .map(|b| (b, ConnectionType::BluetoothPan))
                 }
             }
             PreferredTransport::WifiFirst => {
                 if let Some(ref wifi) = self.wifi_serial {
                     Some((wifi.as_str(), ConnectionType::Wifi))
+                } else if let Some(ref usb) = self.usb_serial {
+                    Some((usb.as_str(), ConnectionType::Usb))
                 } else {
-                    self.usb_serial
+                    self.bt_pan_serial
                         .as_deref()
-                        .map(|u| (u, ConnectionType::Usb))
+                        .map(|b| (b, ConnectionType::BluetoothPan))
+                }
+            }
+            PreferredTransport::BluetoothPanFirst => {
+                if let Some(ref bt) = self.bt_pan_serial {
+                    Some((bt.as_str(), ConnectionType::BluetoothPan))
+                } else if let Some(ref usb) = self.usb_serial {
+                    Some((usb.as_str(), ConnectionType::Usb))
+                } else {
+                    self.wifi_serial
+                        .as_deref()
+                        .map(|w| (w, ConnectionType::Wifi))
                 }
             }
         }
@@ -104,7 +151,14 @@ impl LogicalDeviceGroup {
     pub fn contains_serial(&self, serial: &str) -> bool {
         self.usb_serial.as_deref() == Some(serial)
             || self.wifi_serial.as_deref() == Some(serial)
+            || self.bt_pan_serial.as_deref() == Some(serial)
             || self.hardware_serial == serial
+    }
+
+    pub fn active_links_count(&self) -> usize {
+        usize::from(self.usb_serial.is_some())
+            + usize::from(self.wifi_serial.is_some())
+            + usize::from(self.bt_pan_serial.is_some())
     }
 
     pub fn display_label(&self) -> String {
@@ -112,21 +166,34 @@ impl LogicalDeviceGroup {
             .model_hint
             .clone()
             .unwrap_or_else(|| self.hardware_serial.clone());
-        match (&self.usb_serial, &self.wifi_serial) {
-            (Some(_), Some(_)) => format!("{base} (USB + Wi-Fi)"),
-            (Some(_), None) => format!("{base} (USB)"),
-            (None, Some(_)) => format!("{base} (Wi-Fi)"),
-            (None, None) => base,
+        let mut links = Vec::with_capacity(3);
+        if self.usb_serial.is_some() {
+            links.push("USB");
+        }
+        if self.wifi_serial.is_some() {
+            links.push("Wi-Fi");
+        }
+        if self.bt_pan_serial.is_some() {
+            links.push("BT PAN");
+        }
+        if links.is_empty() {
+            base
+        } else {
+            format!("{base} ({})", links.join(" + "))
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AndroidDeviceInfo {
     pub hardware_serial: String,
     pub serial: String,
     pub usb_serial: Option<String>,
     pub wifi_serial: Option<String>,
+    pub bt_pan_serial: Option<String>,
+    pub usb_rtt_ms: Option<f32>,
+    pub wifi_rtt_ms: Option<f32>,
+    pub bt_pan_rtt_ms: Option<f32>,
     pub name: String,
     pub model: String,
     pub android_version: String,
@@ -143,25 +210,65 @@ impl AndroidDeviceInfo {
         }
     }
 
+    pub fn active_links_count(&self) -> usize {
+        usize::from(self.usb_serial.is_some())
+            + usize::from(self.wifi_serial.is_some())
+            + usize::from(self.bt_pan_serial.is_some())
+    }
+
     pub fn has_dual_transport(&self) -> bool {
+        self.active_links_count() >= 2
+    }
+
+    /// True when USB and Wi-Fi are both linked simultaneously so audio/telemetry offload can run.
+    pub fn has_concurrent_offload_pair(&self) -> bool {
         self.usb_serial.is_some() && self.wifi_serial.is_some()
     }
 
     pub fn alternate_serial(&self) -> Option<&str> {
         match self.connection_type {
-            ConnectionType::Usb => self.wifi_serial.as_deref(),
-            ConnectionType::Wifi => self.usb_serial.as_deref(),
+            ConnectionType::Usb => self
+                .wifi_serial
+                .as_deref()
+                .or(self.bt_pan_serial.as_deref()),
+            ConnectionType::Wifi => self
+                .usb_serial
+                .as_deref()
+                .or(self.bt_pan_serial.as_deref()),
+            ConnectionType::BluetoothPan => self
+                .usb_serial
+                .as_deref()
+                .or(self.wifi_serial.as_deref()),
         }
     }
 
-    pub fn transport_label(&self) -> &'static str {
-        if self.has_dual_transport() {
-            match self.connection_type {
-                ConnectionType::Usb => "USB + Wi-Fi (USB active)",
-                ConnectionType::Wifi => "USB + Wi-Fi (Wi-Fi active)",
+    pub fn transport_label(&self) -> String {
+        let mut parts = Vec::with_capacity(3);
+        if self.usb_serial.is_some() {
+            if let Some(rtt) = self.usb_rtt_ms {
+                parts.push(format!("USB ({rtt:.0}ms)"));
+            } else {
+                parts.push("USB".into());
             }
+        }
+        if self.wifi_serial.is_some() {
+            if let Some(rtt) = self.wifi_rtt_ms {
+                parts.push(format!("Wi-Fi ({rtt:.0}ms)"));
+            } else {
+                parts.push("Wi-Fi".into());
+            }
+        }
+        if self.bt_pan_serial.is_some() {
+            if let Some(rtt) = self.bt_pan_rtt_ms {
+                parts.push(format!("BT PAN ({rtt:.0}ms)"));
+            } else {
+                parts.push("BT PAN".into());
+            }
+        }
+        if parts.is_empty() {
+            self.connection_type.label().into()
         } else {
-            self.connection_type.label()
+            parts.join(" + ")
         }
     }
 }
@@ -194,7 +301,6 @@ pub struct MdnsAdbService {
 
 impl MdnsAdbService {
     pub fn friendly_name(&self) -> String {
-        // Android mDNS names typically look like "adb-SERIAL-random". Strip redundant noise cleanly.
         let cleaned = self
             .service_name
             .strip_prefix("adb-")
@@ -211,7 +317,6 @@ impl MdnsAdbService {
         }
     }
 
-    /// Returns a probable hardware serial prefix when Android uses `adb-<SERIAL>-<suffix>`.
     pub fn serial_hint(&self) -> Option<&str> {
         let stripped = self.service_name.strip_prefix("adb-")?;
         match stripped.rsplit_once('-') {
@@ -229,12 +334,21 @@ pub struct DiscoverySnapshot {
     pub active_device: Option<AndroidDeviceInfo>,
     pub mdns_services: Vec<MdnsAdbService>,
     pub mdns_available: bool,
+    pub bluetooth_has_radio: bool,
+    pub bluetooth_devices: Vec<BluetoothDeviceSummary>,
     pub unauthorized_serial: Option<String>,
     pub offline_serial: Option<String>,
     pub extra_device_count: usize,
 }
 
 pub fn parse_adb_devices_output(output: &str) -> Vec<AdbDeviceEntry> {
+    parse_adb_devices_with_bt_pan(output, &HashSet::new())
+}
+
+pub fn parse_adb_devices_with_bt_pan(
+    output: &str,
+    known_bt_pan_serials: &HashSet<String>,
+) -> Vec<AdbDeviceEntry> {
     let mut entries = Vec::new();
     for raw_line in output.lines() {
         let line = raw_line.trim();
@@ -265,10 +379,16 @@ pub fn parse_adb_devices_output(output: &str) -> Vec<AdbDeviceEntry> {
             }
         }
 
+        let conn_type = if known_bt_pan_serials.contains(serial) {
+            ConnectionType::BluetoothPan
+        } else {
+            ConnectionType::from_serial(serial)
+        };
+
         entries.push(AdbDeviceEntry {
             serial: serial.to_string(),
             state: DeviceAuthState::from_adb_state(state_str),
-            connection_type: ConnectionType::from_serial(serial),
+            connection_type: conn_type,
             product,
             model,
             device_codename,
@@ -332,9 +452,21 @@ pub fn parse_adb_mdns_services(output: &str) -> Vec<MdnsAdbService> {
 
 /// Extracts the Android device's local Wi-Fi IPv4 address from `ip -4 route` or `ip -4 addr` output.
 pub fn parse_android_wlan_ip(output: &str) -> Option<String> {
-    // 1. Prefer Wi-Fi interfaces explicitly (`wlan`, `swlan`, `wifi`) in `ip -4 route`.
+    parse_android_iface_ip(output, &["wlan", "swlan", "wifi"], true)
+}
+
+/// Extracts the Android device's Bluetooth PAN tethering IPv4 address (`bt-pan` or `bnep*`).
+pub fn parse_android_bt_pan_ip(output: &str) -> Option<String> {
+    parse_android_iface_ip(output, &["bt-pan", "bnep", "bt_pan"], false)
+}
+
+fn parse_android_iface_ip(
+    output: &str,
+    iface_prefixes: &[&str],
+    allow_non_cellular_fallback: bool,
+) -> Option<String> {
     let mut fallback_ip = None;
-    let mut in_wifi_iface = false;
+    let mut in_target_iface = false;
 
     for raw_line in output.lines() {
         let line = raw_line.trim();
@@ -342,41 +474,49 @@ pub fn parse_android_wlan_ip(output: &str) -> Option<String> {
             continue;
         }
 
-        // Handle plain single-line property output (e.g. `getprop dhcp.wlan0.ipaddress`).
-        if let Some(ip) = parse_valid_lan_ipv4(line) {
-            return Some(ip);
+        if allow_non_cellular_fallback {
+            if let Some(ip) = parse_valid_lan_ipv4(line) {
+                return Some(ip);
+            }
         }
 
-        // Check `ip -4 addr` interface header (`3: wlan0: <BROADCAST,...>`).
         if line.chars().next().is_some_and(|c| c.is_ascii_digit()) && line.contains(':') {
             let lower = line.to_ascii_lowercase();
-            in_wifi_iface = lower.contains("wlan") || lower.contains("wifi");
+            in_target_iface = iface_prefixes.iter().any(|p| lower.contains(p));
         }
 
-        // Check `ip -4 route` line (`192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.42`).
-        let is_wifi_route = line.contains("dev wlan")
-            || line.contains("dev swlan")
-            || line.contains("dev wifi");
+        let lower_line = line.to_ascii_lowercase();
+        let is_target_route = iface_prefixes
+            .iter()
+            .any(|p| lower_line.contains(&format!("dev {p}")));
 
         if let Some(src_ip) = extract_token_after(line, "src") {
             if let Some(ip) = parse_valid_lan_ipv4(src_ip) {
-                if is_wifi_route {
+                if is_target_route {
                     return Some(ip);
                 }
-                if fallback_ip.is_none() && !line.contains("rmnet") && !line.contains("ccmni") {
+                if allow_non_cellular_fallback
+                    && fallback_ip.is_none()
+                    && !lower_line.contains("rmnet")
+                    && !lower_line.contains("ccmni")
+                    && !lower_line.contains("bt-pan")
+                    && !lower_line.contains("bnep")
+                {
                     fallback_ip = Some(ip);
                 }
             }
         }
 
-        // Check `ip -4 addr` `inet 192.168.1.42/24` line.
         if let Some(inet_tok) = extract_token_after(line, "inet") {
             let ip_part = inet_tok.split('/').next().unwrap_or(inet_tok);
             if let Some(ip) = parse_valid_lan_ipv4(ip_part) {
-                if in_wifi_iface {
+                if in_target_iface {
                     return Some(ip);
                 }
-                if fallback_ip.is_none() && !line.contains("scope host") {
+                if allow_non_cellular_fallback
+                    && fallback_ip.is_none()
+                    && !lower_line.contains("scope host")
+                {
                     fallback_ip = Some(ip);
                 }
             }
@@ -434,19 +574,29 @@ pub fn group_logical_devices(
                         existing.wifi_serial = Some(entry.serial.clone());
                     }
                 }
+                ConnectionType::BluetoothPan => {
+                    if existing.bt_pan_serial.is_none() {
+                        existing.bt_pan_serial = Some(entry.serial.clone());
+                    }
+                }
             }
             if existing.model_hint.is_none() {
                 existing.model_hint = entry.model.clone();
             }
         } else {
-            let (usb_serial, wifi_serial) = match entry.connection_type {
-                ConnectionType::Usb => (Some(entry.serial.clone()), None),
-                ConnectionType::Wifi => (None, Some(entry.serial.clone())),
+            let (usb_serial, wifi_serial, bt_pan_serial) = match entry.connection_type {
+                ConnectionType::Usb => (Some(entry.serial.clone()), None, None),
+                ConnectionType::Wifi => (None, Some(entry.serial.clone()), None),
+                ConnectionType::BluetoothPan => (None, None, Some(entry.serial.clone())),
             };
             groups.push(LogicalDeviceGroup {
                 hardware_serial: hw_serial,
                 usb_serial,
                 wifi_serial,
+                bt_pan_serial,
+                usb_rtt_ms: None,
+                wifi_rtt_ms: None,
+                bt_pan_rtt_ms: None,
                 model_hint: entry.model.clone(),
             });
         }
@@ -484,6 +634,93 @@ pub fn matches_preference(entry: &AdbDeviceEntry, pref: ConnectionPreference) ->
     match pref {
         ConnectionPreference::Any => true,
         ConnectionPreference::UsbOnly => entry.connection_type == ConnectionType::Usb,
-        ConnectionPreference::WifiOnly => entry.connection_type == ConnectionType::Wifi,
+        ConnectionPreference::WifiOnly => matches!(
+            entry.connection_type,
+            ConnectionType::Wifi | ConnectionType::BluetoothPan
+        ),
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RmBtDevice {
+    name: [c_char; 128],
+    address: [c_char; 32],
+    connected: c_int,
+    authenticated: c_int,
+    is_phone: c_int,
+}
+
+#[cfg(windows)]
+extern "C" {
+    fn rm_list_bluetooth_devices(
+        out_list: *mut RmBtDevice,
+        max_count: c_int,
+        out_has_radio: *mut c_int,
+    ) -> c_int;
+    fn rm_read_clipboard_utf8(out_buf: *mut c_char, max_bytes: c_int) -> c_int;
+}
+
+/// Queries paired/connected Windows Bluetooth devices cleanly without blocking.
+pub fn query_windows_bluetooth_devices() -> (bool, Vec<BluetoothDeviceSummary>) {
+    #[cfg(windows)]
+    {
+        let mut raw = [RmBtDevice {
+            name: [0; 128],
+            address: [0; 32],
+            connected: 0,
+            authenticated: 0,
+            is_phone: 0,
+        }; 16];
+        let mut has_radio: c_int = 0;
+        let count = unsafe {
+            rm_list_bluetooth_devices(raw.as_mut_ptr(), raw.len() as c_int, &mut has_radio)
+        };
+        let mut out = Vec::new();
+        for item in raw.iter().take((count.max(0) as usize).min(raw.len())) {
+            let name = unsafe { CStr::from_ptr(item.name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            let address = unsafe { CStr::from_ptr(item.address.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            out.push(BluetoothDeviceSummary {
+                name,
+                address,
+                connected: item.connected != 0,
+                authenticated: item.authenticated != 0,
+                is_phone: item.is_phone != 0,
+            });
+        }
+        // Prioritize Android phones & connected devices at top of list.
+        out.sort_by_key(|d| (!d.is_phone, !d.connected, !d.authenticated));
+        (has_radio != 0, out)
+    }
+    #[cfg(not(windows))]
+    {
+        (false, Vec::new())
+    }
+}
+
+pub fn read_windows_clipboard_utf8() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let mut buf = vec![0u8; 65536];
+        let len = unsafe {
+            rm_read_clipboard_utf8(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int)
+        };
+        if len > 0 {
+            let slice = &buf[..(len as usize).min(buf.len())];
+            let s = String::from_utf8_lossy(slice).to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }

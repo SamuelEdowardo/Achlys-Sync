@@ -1,13 +1,52 @@
 use crate::mirror::protocol::{
     parse_packet_header, ConfigPacketMerger, PacketHeader, StreamSessionMeta, CODEC_ID_H264,
-    PACKET_HEADER_SIZE,
+    CODEC_ID_H265, PACKET_HEADER_SIZE,
 };
 use crate::state::{AppError, AppResult};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
+
+const MAX_POOLED_BUFFERS: usize = 16;
+const MAX_RETAINED_PACKET_CAP: usize = 2 * 1024 * 1024;
+
+/// Bounded pool of reusable byte buffers so steady 60 FPS video streaming allocates 0 packet Vecs.
+#[derive(Debug, Default)]
+pub struct PacketPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl PacketPool {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            buffers: Mutex::new(Vec::with_capacity(MAX_POOLED_BUFFERS)),
+        })
+    }
+
+    pub fn take(&self, len: usize) -> Vec<u8> {
+        let mut buf = {
+            let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pop()
+        }
+        .unwrap_or_else(|| Vec::with_capacity(len.max(4096)));
+        buf.resize(len, 0);
+        buf
+    }
+
+    pub fn give(&self, mut buf: Vec<u8>) {
+        if buf.capacity() > MAX_RETAINED_PACKET_CAP {
+            return;
+        }
+        buf.clear();
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < MAX_POOLED_BUFFERS {
+            guard.push(buf);
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct VideoPacket {
@@ -18,6 +57,7 @@ pub struct VideoPacket {
 
 #[derive(Debug)]
 pub enum VideoEvent {
+    Codec(u32),
     SessionChanged(StreamSessionMeta),
     Packet(VideoPacket),
 }
@@ -25,11 +65,12 @@ pub enum VideoEvent {
 pub struct VideoReceiver;
 
 impl VideoReceiver {
-    /// Reads the H.264 stream from scrcpy-server and forwards config-merged packets
-    /// over a bounded channel, prioritizing freshness on keyframe boundaries.
+    /// Reads the H.264/H.265 stream from scrcpy-server and forwards config-merged packets
+    /// over a bounded channel using pooled buffers to keep RAM allocation flat.
     pub async fn run(
         mut stream: TcpStream,
         tx: mpsc::Sender<VideoEvent>,
+        pool: Arc<PacketPool>,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> AppResult<()> {
         let mut codec_buf = [0u8; 4];
@@ -46,10 +87,14 @@ impl VideoReceiver {
                 "Android video encoder configuration failed".into(),
             ));
         }
-        if codec_id != CODEC_ID_H264 {
+        if codec_id != CODEC_ID_H264 && codec_id != CODEC_ID_H265 {
             return Err(AppError::StreamError(format!(
-                "Unsupported video codec 0x{codec_id:08x}; expected H.264"
+                "Unsupported video codec 0x{codec_id:08x}; expected H.264 or H.265"
             )));
+        }
+
+        if tx.send(VideoEvent::Codec(codec_id)).await.is_err() {
+            return Ok(());
         }
 
         let mut header_buf = [0u8; PACKET_HEADER_SIZE];
@@ -90,8 +135,11 @@ impl VideoReceiver {
                     }
                 }
                 PacketHeader::Media(media) => {
-                    let mut payload = vec![0u8; media.payload_len as usize];
-                    read_exact_or_cancel(&mut stream, &mut payload, &mut cancel_rx).await?;
+                    let mut payload = pool.take(media.payload_len as usize);
+                    if let Err(err) = read_exact_or_cancel(&mut stream, &mut payload, &mut cancel_rx).await {
+                        pool.give(payload);
+                        return Err(err);
+                    }
                     let recv_at = Instant::now();
 
                     if let Some(merged) = merger.push(media.is_config, payload) {
@@ -100,7 +148,6 @@ impl VideoReceiver {
                             is_keyframe: media.is_keyframe,
                             recv_at,
                         });
-                        // Bounded channel: apply backpressure normally, or fail cleanly on close.
                         if let Err(mpsc::error::TrySendError::Full(pkt)) = tx.try_send(pkt) {
                             if media.is_keyframe {
                                 warn!("Video decoder lagging behind; waiting to deliver fresh keyframe");

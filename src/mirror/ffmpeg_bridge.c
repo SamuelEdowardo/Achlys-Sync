@@ -335,14 +335,17 @@ static int open_video_context(RmVideoDecoder *dec, int prefer_hw, char *err_buf,
     return 0;
 }
 
-RmVideoDecoder *rm_video_decoder_create(int prefer_hw, char *err_buf, int err_len) {
+RmVideoDecoder *rm_video_decoder_create(int is_hevc, int prefer_hw, char *err_buf, int err_len) {
     if (rm_ffmpeg_init(err_buf, err_len) != 0) {
         return NULL;
     }
 
-    const AVCodec *codec = g_ff.avcodec_find_decoder(AV_CODEC_ID_H264);
+    enum AVCodecID codec_id = is_hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
+    const AVCodec *codec = g_ff.avcodec_find_decoder(codec_id);
     if (!codec) {
-        write_err(err_buf, err_len, "H.264 decoder not available in FFmpeg build");
+        write_err(err_buf, err_len,
+                  is_hevc ? "HEVC (H.265) decoder not available in FFmpeg build"
+                          : "H.264 decoder not available in FFmpeg build");
         return NULL;
     }
 
@@ -444,7 +447,7 @@ int rm_video_decoder_decode(RmVideoDecoder *dec, const uint8_t *data, int len,
                 dec->sws,
                 src->width, src->height, (enum AVPixelFormat)src->format,
                 src->width, src->height, AV_PIX_FMT_RGBA,
-                SWS_BILINEAR, NULL, NULL, NULL);
+                SWS_FAST_BILINEAR, NULL, NULL, NULL);
             if (!dec->sws) {
                 write_err(err_buf, err_len, "Failed to create swscale RGBA context");
                 g_ff.av_frame_unref(dec->hw_frame);

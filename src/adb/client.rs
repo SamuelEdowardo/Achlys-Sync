@@ -3,15 +3,18 @@ use crate::adb::connection::{
     validate_serial,
 };
 use crate::adb::discovery::{
-    group_logical_devices, matches_preference, parse_adb_devices_output, parse_adb_mdns_services,
-    parse_android_wlan_ip, parse_wm_size, AdbDeviceEntry, AndroidDeviceInfo,
+    group_logical_devices, matches_preference, parse_adb_devices_with_bt_pan,
+    parse_adb_mdns_services, parse_android_bt_pan_ip, parse_android_wlan_ip, parse_wm_size,
+    query_windows_bluetooth_devices, AdbDeviceEntry, AndroidDeviceInfo,
     DeviceAuthState, DiscoverySnapshot, LogicalDeviceGroup, MdnsAdbService, MdnsServiceKind,
     PreferredTransport,
 };
 use crate::state::{AppError, AppResult, ConnectionPreference};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
@@ -26,27 +29,76 @@ const DEFAULT_ADB_TCPIP_PORT: u16 = 5555;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
+struct CachedDeviceProps {
+    hardware_serial: String,
+    name: String,
+    model: String,
+    android_version: String,
+    resolution: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HybridProvisionReport {
+    pub wifi_target: Option<String>,
+    pub bt_pan_target: Option<String>,
+    pub wifi_rtt_ms: Option<f32>,
+    pub bt_pan_rtt_ms: Option<f32>,
+}
+
+impl HybridProvisionReport {
+    pub fn summary_message(&self) -> String {
+        match (&self.wifi_target, &self.bt_pan_target) {
+            (Some(_), Some(_)) => format!(
+                "Tri-Link ready: USB + Wi-Fi{} + Bluetooth PAN{} active together.",
+                fmt_rtt_suffix(self.wifi_rtt_ms),
+                fmt_rtt_suffix(self.bt_pan_rtt_ms)
+            ),
+            (Some(_), None) => format!(
+                "Dual-Link ready: USB + Wi-Fi{} active together for multi-path offload.",
+                fmt_rtt_suffix(self.wifi_rtt_ms)
+            ),
+            (None, Some(_)) => format!(
+                "USB + Bluetooth PAN{} active together.",
+                fmt_rtt_suffix(self.bt_pan_rtt_ms)
+            ),
+            (None, None) => "No wireless or Bluetooth PAN network detected on phone.".into(),
+        }
+    }
+}
+
+fn fmt_rtt_suffix(rtt: Option<f32>) -> String {
+    rtt.map(|ms| format!(" ({ms:.1} ms)"))
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone)]
 pub struct AdbClient {
     adb_path: PathBuf,
+    cache: Arc<Mutex<HashMap<String, CachedDeviceProps>>>,
+    bt_pan_serials: Arc<Mutex<HashSet<String>>>,
+    rtt_cache: Arc<Mutex<HashMap<String, f32>>>,
 }
 
 impl AdbClient {
     pub fn locate() -> AppResult<Self> {
         if let Some(path) = find_bundled_adb() {
-            return Ok(Self { adb_path: path });
+            return Ok(Self::with_path(path));
         }
         if let Ok(output) = std::process::Command::new("adb").arg("version").output() {
             if output.status.success() {
-                return Ok(Self {
-                    adb_path: PathBuf::from("adb"),
-                });
+                return Ok(Self::with_path(PathBuf::from("adb")));
             }
         }
         Err(AppError::AdbMissing)
     }
 
     pub fn with_path(adb_path: PathBuf) -> Self {
-        Self { adb_path }
+        Self {
+            adb_path,
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            bt_pan_serials: Arc::new(Mutex::new(HashSet::new())),
+            rtt_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     pub fn executable(&self) -> &Path {
@@ -101,9 +153,28 @@ impl AdbClient {
         Ok(())
     }
 
+    pub fn kill_server_blocking(&self) {
+        let mut cmd = std::process::Command::new(&self.adb_path);
+        cmd.arg("kill-server")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = cmd.status();
+    }
+
     pub async fn devices(&self) -> AppResult<Vec<AdbDeviceEntry>> {
         let out = self.run_args(&["devices", "-l"], ADB_CMD_TIMEOUT).await?;
-        Ok(parse_adb_devices_output(&out))
+        let bt_set = self
+            .bt_pan_serials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Ok(parse_adb_devices_with_bt_pan(&out, &bt_set))
     }
 
     pub async fn mdns_services(&self) -> (bool, Vec<MdnsAdbService>) {
@@ -124,12 +195,44 @@ impl AdbClient {
         Ok(out.trim().to_string())
     }
 
-    pub async fn get_device_info(
-        &self,
-        entry: &AdbDeviceEntry,
-        group: &LogicalDeviceGroup,
-    ) -> AppResult<AndroidDeviceInfo> {
+    pub async fn measure_rtt_ms(&self, serial: &str) -> Option<f32> {
+        if validate_serial(serial).is_err() {
+            return None;
+        }
+        let start = Instant::now();
+        if self
+            .run_args(&["-s", serial, "shell", "true"], Duration::from_secs(2))
+            .await
+            .is_ok()
+        {
+            let ms = start.elapsed().as_secs_f32() * 1000.0;
+            let mut rtts = self.rtt_cache.lock().unwrap_or_else(|e| e.into_inner());
+            rtts.insert(serial.to_string(), ms);
+            Some(ms)
+        } else {
+            None
+        }
+    }
+
+    async fn fetch_and_cache_props(&self, entry: &AdbDeviceEntry) -> AppResult<CachedDeviceProps> {
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&entry.serial)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+
         validate_serial(&entry.serial)?;
+        let hardware_serial = self
+            .getprop(&entry.serial, "ro.serialno")
+            .await
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| entry.serial.clone());
+
         let model = match self.getprop(&entry.serial, "ro.product.model").await {
             Ok(v) if !v.is_empty() => v,
             _ => entry.model.clone().unwrap_or_else(|| "Android Device".into()),
@@ -166,16 +269,41 @@ impl AdbClient {
             .ok()
             .and_then(|out| parse_wm_size(&out));
 
+        let props = CachedDeviceProps {
+            hardware_serial,
+            name,
+            model,
+            android_version,
+            resolution,
+        };
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(entry.serial.clone(), props.clone());
+
+        Ok(props)
+    }
+
+    pub async fn get_device_info(
+        &self,
+        entry: &AdbDeviceEntry,
+        group: &LogicalDeviceGroup,
+    ) -> AppResult<AndroidDeviceInfo> {
+        let props = self.fetch_and_cache_props(entry).await?;
         Ok(AndroidDeviceInfo {
             hardware_serial: group.hardware_serial.clone(),
             serial: entry.serial.clone(),
             usb_serial: group.usb_serial.clone(),
             wifi_serial: group.wifi_serial.clone(),
-            name,
-            model,
-            android_version,
+            bt_pan_serial: group.bt_pan_serial.clone(),
+            usb_rtt_ms: group.usb_rtt_ms,
+            wifi_rtt_ms: group.wifi_rtt_ms,
+            bt_pan_rtt_ms: group.bt_pan_rtt_ms,
+            name: props.name,
+            model: props.model,
+            android_version: props.android_version,
             connection_type: entry.connection_type,
-            resolution,
+            resolution: props.resolution,
             auth_state: entry.state.clone(),
         })
     }
@@ -185,10 +313,33 @@ impl AdbClient {
         pref: ConnectionPreference,
         transport_priority: PreferredTransport,
         preferred_hardware_serial: Option<&str>,
+        include_mdns_and_bt: bool,
+        measure_rtt: bool,
     ) -> AppResult<DiscoverySnapshot> {
-        let (devices_res, (mdns_available, raw_mdns)) =
-            tokio::join!(self.devices(), self.mdns_services());
+        let (devices_res, mdns_pair, bt_pair) = if include_mdns_and_bt {
+            let bt_fut = tokio::task::spawn_blocking(query_windows_bluetooth_devices);
+            let (d, m, b) = tokio::join!(self.devices(), self.mdns_services(), bt_fut);
+            (d, m, b.unwrap_or((false, Vec::new())))
+        } else {
+            (self.devices().await, (true, Vec::new()), (false, Vec::new()))
+        };
+
         let entries = devices_res?;
+        let (mdns_available, raw_mdns) = mdns_pair;
+        let (bluetooth_has_radio, bluetooth_devices) = bt_pair;
+
+        // Prune disconnected serials from caches so stale device metadata never lingers.
+        {
+            let active_set: HashSet<&str> = entries.iter().map(|e| e.serial.as_str()).collect();
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|k, _| active_set.contains(k.as_str()));
+            self.rtt_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|k, _| active_set.contains(k.as_str()));
+        }
 
         let filtered: Vec<AdbDeviceEntry> = entries
             .iter()
@@ -206,23 +357,58 @@ impl AdbClient {
             .find(|e| e.state == DeviceAuthState::Offline)
             .map(|e| e.serial.clone());
 
-        // Resolve hardware serial (`ro.serialno`) for authorized devices so USB and Wi-Fi links
-        // belonging to the exact same physical Android phone merge cleanly into one device entry.
         let mut entries_with_hw = Vec::with_capacity(entries.len());
         for entry in &entries {
             if entry.state == DeviceAuthState::Authorized {
                 let hw = self
-                    .getprop(&entry.serial, "ro.serialno")
+                    .fetch_and_cache_props(entry)
                     .await
                     .ok()
-                    .filter(|s| !s.is_empty());
+                    .map(|p| p.hardware_serial);
                 entries_with_hw.push((entry.clone(), hw));
             } else {
                 entries_with_hw.push((entry.clone(), None));
             }
         }
 
-        let logical_devices = group_logical_devices(&entries_with_hw, pref);
+        let mut logical_devices = group_logical_devices(&entries_with_hw, pref);
+
+        // Attach cached or freshly measured RTT telemetry per transport link.
+        for grp in &mut logical_devices {
+            if let Some(ref u) = grp.usb_serial {
+                grp.usb_rtt_ms = if measure_rtt {
+                    self.measure_rtt_ms(u).await
+                } else {
+                    self.rtt_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(u)
+                        .copied()
+                };
+            }
+            if let Some(ref w) = grp.wifi_serial {
+                grp.wifi_rtt_ms = if measure_rtt {
+                    self.measure_rtt_ms(w).await
+                } else {
+                    self.rtt_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(w)
+                        .copied()
+                };
+            }
+            if let Some(ref b) = grp.bt_pan_serial {
+                grp.bt_pan_rtt_ms = if measure_rtt {
+                    self.measure_rtt_ms(b).await
+                } else {
+                    self.rtt_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(b)
+                        .copied()
+                };
+            }
+        }
 
         let selected_group = if let Some(wanted) = preferred_hardware_serial {
             logical_devices
@@ -253,7 +439,6 @@ impl AdbClient {
             None
         };
 
-        // Filter out already-connected Wi-Fi endpoints so the Zero-IP list highlights actionable phones.
         let mdns_services = raw_mdns
             .into_iter()
             .filter(|svc| {
@@ -274,12 +459,13 @@ impl AdbClient {
             active_device,
             mdns_services,
             mdns_available,
+            bluetooth_has_radio,
+            bluetooth_devices,
             unauthorized_serial,
             offline_serial,
         })
     }
 
-    /// Reads the phone's Wi-Fi IP over an active USB ADB session without user input.
     pub async fn detect_device_wifi_ip(&self, usb_serial: &str) -> AppResult<String> {
         validate_serial(usb_serial)?;
 
@@ -300,40 +486,121 @@ impl AdbClient {
         ))
     }
 
-    /// Enables Wi-Fi ADB over a USB connection with zero IP input required from the user.
-    pub async fn enable_wifi_from_usb(&self, usb_serial: &str) -> AppResult<String> {
+    pub async fn detect_device_bt_pan_ip(&self, usb_serial: &str) -> Option<String> {
+        if validate_serial(usb_serial).is_err() {
+            return None;
+        }
+        if let Ok(out) = self
+            .run_args(
+                &["-s", usb_serial, "shell", "ip", "-4", "addr"],
+                Duration::from_secs(3),
+            )
+            .await
+        {
+            if let Some(ip) = parse_android_bt_pan_ip(&out) {
+                return validate_ip_or_host(&ip).ok();
+            }
+        }
+        None
+    }
+
+    /// Combines USB + Wi-Fi (+ Bluetooth PAN if active on phone) with zero IP input needed.
+    pub async fn enable_all_links_from_usb(
+        &self,
+        usb_serial: &str,
+    ) -> AppResult<HybridProvisionReport> {
         validate_serial(usb_serial)?;
-        let wifi_ip = self.detect_device_wifi_ip(usb_serial).await?;
-        let target = format!("{wifi_ip}:{DEFAULT_ADB_TCPIP_PORT}");
+        let wifi_res = self.detect_device_wifi_ip(usb_serial).await;
+        let bt_pan_ip = self.detect_device_bt_pan_ip(usb_serial).await;
 
-        if let Ok(current) = self.devices().await {
-            if current
+        let wifi_ip = match (wifi_res, &bt_pan_ip) {
+            (Ok(ip), _) => Some(ip),
+            (Err(_), Some(_)) => None,
+            (Err(err), None) => return Err(err),
+        };
+
+        let existing = self.devices().await.unwrap_or_default();
+        let wifi_target = wifi_ip
+            .as_ref()
+            .map(|ip| format!("{ip}:{DEFAULT_ADB_TCPIP_PORT}"));
+        let bt_pan_target = bt_pan_ip
+            .as_ref()
+            .map(|ip| format!("{ip}:{DEFAULT_ADB_TCPIP_PORT}"));
+
+        let wifi_already = wifi_target.as_ref().is_some_and(|t| {
+            existing
                 .iter()
-                .any(|d| d.serial == target && d.state == DeviceAuthState::Authorized)
-            {
-                info!("Wi-Fi ADB already active for {} at {}", usb_serial, target);
-                return Ok(target);
+                .any(|d| d.serial == *t && d.state == DeviceAuthState::Authorized)
+        });
+        let bt_already = bt_pan_target.as_ref().is_some_and(|t| {
+            existing
+                .iter()
+                .any(|d| d.serial == *t && d.state == DeviceAuthState::Authorized)
+        });
+
+        let need_tcpip = (wifi_ip.is_some() && !wifi_already) || (bt_pan_ip.is_some() && !bt_already);
+        if need_tcpip {
+            info!(
+                "Enabling TCP/IP ADB on port {} via USB {}",
+                DEFAULT_ADB_TCPIP_PORT, usb_serial
+            );
+            let port_str = DEFAULT_ADB_TCPIP_PORT.to_string();
+            self.run_args(&["-s", usb_serial, "tcpip", &port_str], ADB_CMD_TIMEOUT)
+                .await?;
+        }
+
+        let mut connected_wifi: Option<String> = if wifi_already { wifi_target.clone() } else { None };
+        let mut last_wifi_err = None;
+        if let (Some(ip), None) = (&wifi_ip, &connected_wifi) {
+            for attempt in 0..5 {
+                tokio::time::sleep(Duration::from_millis(if attempt == 0 { 650 } else { 400 })).await;
+                match self.connect(ip, DEFAULT_ADB_TCPIP_PORT).await {
+                    Ok(_) => {
+                        connected_wifi = wifi_target.clone();
+                        break;
+                    }
+                    Err(err) => last_wifi_err = Some(err),
+                }
             }
         }
 
-        info!("Enabling TCP/IP ADB on port {} via USB {}", DEFAULT_ADB_TCPIP_PORT, usb_serial);
-        let port_str = DEFAULT_ADB_TCPIP_PORT.to_string();
-        self.run_args(&["-s", usb_serial, "tcpip", &port_str], ADB_CMD_TIMEOUT)
-            .await?;
-
-        // Give adbd on Android a moment to restart in TCP mode, then connect without user typing IP.
-        let mut last_err = None;
-        for attempt in 0..5 {
-            tokio::time::sleep(Duration::from_millis(if attempt == 0 { 650 } else { 400 })).await;
-            match self.connect(&wifi_ip, DEFAULT_ADB_TCPIP_PORT).await {
-                Ok(_) => return Ok(target),
-                Err(err) => last_err = Some(err),
+        let mut connected_bt: Option<String> = if bt_already { bt_pan_target.clone() } else { None };
+        if let (Some(ip), None) = (&bt_pan_ip, &connected_bt) {
+            if self.connect(ip, DEFAULT_ADB_TCPIP_PORT).await.is_ok() {
+                connected_bt = bt_pan_target.clone();
             }
         }
 
-        Err(last_err.unwrap_or_else(|| {
-            AppError::AdbFailed("Device enabled Wi-Fi ADB but did not accept TCP connection on this network".into())
-        }))
+        if let Some(ref bt_serial) = connected_bt {
+            self.bt_pan_serials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(bt_serial.clone());
+        }
+
+        if connected_wifi.is_none() && connected_bt.is_none() {
+            return Err(last_wifi_err.unwrap_or_else(|| {
+                AppError::AdbFailed(
+                    "Device enabled wireless ADB but did not accept TCP connection on Wi-Fi or Bluetooth PAN".into(),
+                )
+            }));
+        }
+
+        let wifi_rtt_ms = match &connected_wifi {
+            Some(s) => self.measure_rtt_ms(s).await,
+            None => None,
+        };
+        let bt_pan_rtt_ms = match &connected_bt {
+            Some(s) => self.measure_rtt_ms(s).await,
+            None => None,
+        };
+
+        Ok(HybridProvisionReport {
+            wifi_target: connected_wifi,
+            bt_pan_target: connected_bt,
+            wifi_rtt_ms,
+            bt_pan_rtt_ms,
+        })
     }
 
     pub async fn connect_mdns_service(&self, service: &MdnsAdbService) -> AppResult<String> {
@@ -352,7 +619,6 @@ impl AdbClient {
         let host = validate_ip_or_host(&service.host)?;
         let _ = self.pair(&host, service.port, pairing_code).await?;
 
-        // Look up the matching _adb-tls-connect._tcp mDNS endpoint and auto-connect right after pairing.
         let hint = service.serial_hint().map(str::to_string);
         for _ in 0..5 {
             tokio::time::sleep(Duration::from_millis(450)).await;
@@ -421,7 +687,7 @@ impl AdbClient {
         let host = validate_ip_or_host(host)?;
         let _ = validate_port(&port.to_string())?;
         let target = format!("{host}:{port}");
-        info!("Connecting ADB over Wi-Fi to {}", target);
+        info!("Connecting ADB TCP/IP to {}", target);
 
         let out = self.run_args(&["connect", &target], ADB_CMD_TIMEOUT).await?;
         let lower = out.to_lowercase();
@@ -438,6 +704,10 @@ impl AdbClient {
     pub async fn disconnect(&self, target: &str) -> AppResult<()> {
         validate_serial(target)?;
         let _ = self.run_args(&["disconnect", target], ADB_CMD_TIMEOUT).await?;
+        self.bt_pan_serials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(target);
         Ok(())
     }
 
@@ -519,6 +789,16 @@ impl AdbClient {
             .await;
         Ok(())
     }
+
+    pub async fn kill_remote_scrcpy_scid(&self, serial: &str, scid: u32) -> AppResult<()> {
+        validate_serial(serial)?;
+        let pattern = format!("scid={scid:08x}");
+        let shell_cmd = format!("pkill -f {pattern} >/dev/null 2>&1 || true");
+        let _ = self
+            .run_args(&["-s", serial, "shell", &shell_cmd], Duration::from_secs(3))
+            .await;
+        Ok(())
+    }
 }
 
 fn pick_default_group(
@@ -526,13 +806,17 @@ fn pick_default_group(
     priority: PreferredTransport,
 ) -> Option<&LogicalDeviceGroup> {
     match priority {
-        PreferredTransport::AutoUsbFirst => groups
+        PreferredTransport::AutoFastestFirst => groups
             .iter()
             .find(|g| g.usb_serial.is_some())
             .or_else(|| groups.first()),
         PreferredTransport::WifiFirst => groups
             .iter()
             .find(|g| g.wifi_serial.is_some())
+            .or_else(|| groups.first()),
+        PreferredTransport::BluetoothPanFirst => groups
+            .iter()
+            .find(|g| g.bt_pan_serial.is_some())
             .or_else(|| groups.first()),
     }
 }

@@ -1,20 +1,26 @@
 use crate::adb::{
-    validate_pairing_code, AdbClient, AndroidDeviceInfo, ConnectionType, DiscoverySnapshot,
-    MdnsAdbService, MdnsServiceKind, PreferredTransport,
+    read_windows_clipboard_utf8, validate_pairing_code, AdbClient, AndroidDeviceInfo,
+    ConnectionType, DiscoverySnapshot, HybridProvisionReport, MdnsAdbService, MdnsServiceKind,
+    PreferredTransport,
 };
 use crate::input::{compute_content_rect, InputController, NavAction};
 use crate::mirror::decoder::verify_ffmpeg_runtime;
 use crate::mirror::server::locate_scrcpy_server;
 use crate::state::session::{SessionManager, SessionPhase, SessionSnapshot};
 use crate::state::{
-    BitrateMode, ConnectionPreference, HwDecodeMode, MirrorSettings, ResolutionPreset, ThemeMode,
+    BitrateMode, CaptureOrientationMode, ConnectionPreference, HwDecodeMode, MirrorSettings,
+    QualityPreset, ResolutionPreset, ThemeMode, VideoCodecMode,
 };
-use std::sync::mpsc as std_mpsc;
+use std::collections::VecDeque;
+use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tracing::{error, info, warn};
 
-const AUTO_REFRESH_INTERVAL: Duration = Duration::from_millis(2500);
+const IDLE_REFRESH_INTERVAL: Duration = Duration::from_millis(2500);
+const ACTIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const IDLE_RTT_INTERVAL: Duration = Duration::from_secs(12);
+const MAX_RETIRED_IMAGES: usize = 6;
 const BRAND_LOGO_RGBA_64: &[u8] = include_bytes!("../assets/achlys-sync-64.rgba");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +31,7 @@ enum ActiveView {
 
 enum BgEvent {
     DiscoveryDone(Result<DiscoverySnapshot, String>),
-    EnableWifiDone(Result<String, String>),
+    EnableWifiDone(Result<HybridProvisionReport, String>),
     WifiPairDone(Result<String, String>),
     WifiConnectDone(Result<String, String>),
     WifiDisconnectDone(Result<(), String>),
@@ -105,9 +111,9 @@ pub struct AchlysSyncApp {
 
     discovery: DiscoverySnapshot,
     selected_hw_serial: Option<String>,
-    transport_priority: PreferredTransport,
     scanning_devices: bool,
     last_refresh_at: Instant,
+    last_rtt_at: Instant,
     adb_error: Option<String>,
     auto_started_serial: Option<String>,
 
@@ -118,13 +124,19 @@ pub struct AchlysSyncApp {
     wifi_busy: Option<String>,
     wifi_feedback: Option<(bool, String)>,
 
-    // Mirror viewer texture and input controller.
+    // Mirror viewer texture, zero-alloc frame recycler, and streamer/input state.
     mirror_texture: Option<egui::TextureHandle>,
     last_frame_seq: u64,
-    recycled_image: Option<egui::ColorImage>,
+    active_frame_image: Option<Arc<egui::ColorImage>>,
+    retired_images: VecDeque<Arc<egui::ColorImage>>,
     input_controller: Option<InputController>,
     touch_simulation: bool,
+    clean_mode: bool,
+    privacy_shield: bool,
+    input_locked: bool,
+    phone_screen_off: bool,
     applied_theme: Option<ThemeMode>,
+    applied_always_on_top: Option<bool>,
 }
 
 impl AchlysSyncApp {
@@ -187,9 +199,9 @@ impl AchlysSyncApp {
             bg_rx,
             discovery: DiscoverySnapshot::default(),
             selected_hw_serial: None,
-            transport_priority: PreferredTransport::AutoUsbFirst,
             scanning_devices: false,
-            last_refresh_at: Instant::now() - AUTO_REFRESH_INTERVAL,
+            last_refresh_at: Instant::now() - ACTIVE_REFRESH_INTERVAL,
+            last_rtt_at: Instant::now() - IDLE_RTT_INTERVAL,
             adb_error: None,
             auto_started_serial: None,
             selected_pairing_service: None,
@@ -199,15 +211,157 @@ impl AchlysSyncApp {
             wifi_feedback: None,
             mirror_texture: None,
             last_frame_seq: 0,
-            recycled_image: None,
+            active_frame_image: None,
+            retired_images: VecDeque::with_capacity(MAX_RETIRED_IMAGES),
             input_controller: None,
             touch_simulation: true,
+            clean_mode: false,
+            privacy_shield: false,
+            input_locked: false,
+            phone_screen_off: false,
             applied_theme: None,
+            applied_always_on_top: None,
         };
 
         app.apply_theme(&cc.egui_ctx);
-        app.trigger_device_refresh(cc.egui_ctx.clone());
+        app.apply_always_on_top(&cc.egui_ctx);
+        app.trigger_device_refresh(cc.egui_ctx.clone(), true, true);
         app
+    }
+
+    fn apply_always_on_top(&mut self, ctx: &egui::Context) {
+        if self.applied_always_on_top == Some(self.settings.always_on_top) {
+            return;
+        }
+        let level = if self.settings.always_on_top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+        self.applied_always_on_top = Some(self.settings.always_on_top);
+    }
+
+    fn fit_window_to_aspect(&self, ctx: &egui::Context, aw: u32, ah: u32) {
+        if aw == 0 || ah == 0 {
+            return;
+        }
+        let aspect = aw as f32 / ah as f32;
+        let monitor = ctx
+            .input(|i| i.viewport().monitor_size)
+            .unwrap_or(egui::vec2(1920.0, 1080.0));
+        let max_w = (monitor.x * 0.92).max(640.0);
+        let max_h = (monitor.y * 0.90).max(480.0);
+
+        let side_chrome = if self.clean_mode { 0.0 } else { 340.0 };
+        let vert_chrome = if self.clean_mode { 0.0 } else { 96.0 };
+        let stage_pad = if self.clean_mode { 0.0 } else { 16.0 };
+
+        let cur_h = ctx.content_rect().height().clamp(520.0, max_h);
+        let mut stage_h = (cur_h - vert_chrome - stage_pad).max(360.0);
+        let mut stage_w = stage_h * aspect;
+
+        if stage_w + side_chrome + stage_pad > max_w {
+            stage_w = (max_w - side_chrome - stage_pad).max(320.0);
+            stage_h = stage_w / aspect;
+        }
+        if stage_h + vert_chrome + stage_pad > max_h {
+            stage_h = (max_h - vert_chrome - stage_pad).max(320.0);
+            stage_w = stage_h * aspect;
+        }
+
+        let target_w = (stage_w + side_chrome + stage_pad).clamp(480.0, max_w);
+        let target_h = (stage_h + vert_chrome + stage_pad).clamp(420.0, max_h);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            target_w.round(),
+            target_h.round(),
+        )));
+    }
+
+    fn handle_global_hotkeys(&mut self, ctx: &egui::Context, session_snap: &SessionSnapshot) {
+        let is_active = matches!(session_snap.phase, SessionPhase::Active);
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_only = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+
+        let mut toggle_clean = false;
+        let mut exit_settings = false;
+        let mut toggle_input_lock = false;
+        let mut toggle_privacy = false;
+        let mut paste_clip = false;
+        let mut toggle_top = false;
+        let mut toggle_mute = false;
+
+        ctx.input_mut(|i| {
+            if is_active && i.consume_key(egui::Modifiers::NONE, egui::Key::F11) {
+                toggle_clean = true;
+            }
+            if self.active_view == ActiveView::Settings
+                && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+            {
+                exit_settings = true;
+            } else if is_active
+                && self.clean_mode
+                && self.input_locked
+                && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+            {
+                toggle_clean = true;
+            }
+            if is_active && i.consume_key(ctrl_shift, egui::Key::L) {
+                toggle_input_lock = true;
+            }
+            if is_active && i.consume_key(ctrl_shift, egui::Key::B) {
+                toggle_privacy = true;
+            }
+            if is_active && i.consume_key(ctrl_shift, egui::Key::V) {
+                paste_clip = true;
+            }
+            if i.consume_key(ctrl_shift, egui::Key::T) {
+                toggle_top = true;
+            }
+            if is_active && self.settings.audio_enabled && i.consume_key(ctrl_only, egui::Key::M) {
+                toggle_mute = true;
+            }
+        });
+
+        if exit_settings {
+            self.active_view = ActiveView::Dashboard;
+        }
+        if toggle_clean {
+            self.clean_mode = !self.clean_mode;
+        }
+        if toggle_input_lock {
+            self.input_locked = !self.input_locked;
+            if let Some(ref mut ctrl) = self.input_controller {
+                ctrl.set_input_locked(self.input_locked);
+            }
+        }
+        if toggle_privacy {
+            self.privacy_shield = !self.privacy_shield;
+        }
+        if paste_clip {
+            if let Some(text) = read_windows_clipboard_utf8() {
+                if let Some(ref ctrl) = self.input_controller {
+                    ctrl.trigger_set_clipboard(text, true);
+                }
+            }
+        }
+        if toggle_top {
+            self.settings.always_on_top = !self.settings.always_on_top;
+            self.settings.save();
+            self.apply_always_on_top(ctx);
+        }
+        if toggle_mute {
+            self.settings.audio_muted = !self.settings.audio_muted;
+            self.session.set_audio_muted(self.settings.audio_muted);
+            self.settings.save();
+        }
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
@@ -249,7 +403,12 @@ impl AchlysSyncApp {
         self.applied_theme = Some(self.settings.theme);
     }
 
-    fn trigger_device_refresh(&mut self, ctx: egui::Context) {
+    fn trigger_device_refresh(
+        &mut self,
+        ctx: egui::Context,
+        include_mdns_and_bt: bool,
+        measure_rtt: bool,
+    ) {
         if self.scanning_devices {
             return;
         }
@@ -258,14 +417,23 @@ impl AchlysSyncApp {
         };
         self.scanning_devices = true;
         self.last_refresh_at = Instant::now();
+        if measure_rtt {
+            self.last_rtt_at = Instant::now();
+        }
         let pref = self.settings.connection_preference;
-        let priority = self.transport_priority;
+        let priority = self.settings.transport_priority;
         let preferred_hw = self.selected_hw_serial.clone();
         let tx = self.bg_tx.clone();
 
         self.runtime.spawn(async move {
             let res = adb
-                .refresh_snapshot(pref, priority, preferred_hw.as_deref())
+                .refresh_snapshot(
+                    pref,
+                    priority,
+                    preferred_hw.as_deref(),
+                    include_mdns_and_bt,
+                    measure_rtt,
+                )
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::DiscoveryDone(res));
@@ -273,18 +441,19 @@ impl AchlysSyncApp {
         });
     }
 
-    fn trigger_enable_wifi_from_usb(&mut self, usb_serial: String, ctx: egui::Context) {
+    fn trigger_enable_all_links_from_usb(&mut self, usb_serial: String, ctx: egui::Context) {
         let Some(adb) = self.adb.clone() else {
             self.wifi_feedback = Some((false, "ADB binary is missing".into()));
             return;
         };
-        self.wifi_busy = Some("Detecting phone Wi-Fi and enabling wireless ADB via USB...".into());
+        self.wifi_busy =
+            Some("Configuring Wi-Fi + scanning Bluetooth PAN links via USB...".into());
         self.wifi_feedback = None;
         let tx = self.bg_tx.clone();
 
         self.runtime.spawn(async move {
             let res = adb
-                .enable_wifi_from_usb(&usb_serial)
+                .enable_all_links_from_usb(&usb_serial)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::EnableWifiDone(res));
@@ -383,10 +552,25 @@ impl AchlysSyncApp {
         }
         self.last_frame_seq = 0;
         self.mirror_texture = None;
+        self.active_frame_image = None;
+        self.retired_images.clear();
+        self.phone_screen_off = false;
+
+        let offload_serial = if self.settings.multi_link_offload
+            && self.settings.connection_preference == ConnectionPreference::Any
+            && self.settings.audio_enabled
+            && device.connection_type == ConnectionType::Usb
+        {
+            device.wifi_serial.clone()
+        } else {
+            None
+        };
+
         self.session.start_session(
             device.serial.clone(),
             device.name.clone(),
             device.alternate_serial().map(str::to_string),
+            offload_serial,
             self.settings.clone(),
             ctx.clone(),
         );
@@ -399,12 +583,19 @@ impl AchlysSyncApp {
         self.input_controller = None;
         self.last_frame_seq = 0;
         self.mirror_texture = None;
+        self.active_frame_image = None;
+        self.retired_images.clear();
+        self.clean_mode = false;
+        self.privacy_shield = false;
+        self.input_locked = false;
+        self.phone_screen_off = false;
     }
 
     fn sync_input_controller(&mut self) {
         if let Some(tx) = self.session.control_sender() {
             let mut ctrl = InputController::new(tx);
             ctrl.set_touch_simulation(self.touch_simulation);
+            ctrl.set_input_locked(self.input_locked);
             self.input_controller = Some(ctrl);
         } else {
             self.input_controller = None;
@@ -432,11 +623,20 @@ impl AchlysSyncApp {
         let alt = matching_group.and_then(|g| {
             let cur_type = ConnectionType::from_serial(&current_serial);
             match cur_type {
-                ConnectionType::Usb => g.wifi_serial.clone(),
-                ConnectionType::Wifi => g.usb_serial.clone(),
+                ConnectionType::Usb => g.wifi_serial.clone().or_else(|| g.bt_pan_serial.clone()),
+                ConnectionType::Wifi => g.usb_serial.clone().or_else(|| g.bt_pan_serial.clone()),
+                ConnectionType::BluetoothPan => g.usb_serial.clone().or_else(|| g.wifi_serial.clone()),
+            }
+        });
+        let offload = matching_group.and_then(|g| {
+            if g.usb_serial.is_some() {
+                g.wifi_serial.clone()
+            } else {
+                None
             }
         });
         self.session.update_fallback_serial(alt);
+        self.session.update_offload_serial(offload);
     }
 
     fn poll_background_events(&mut self, ctx: &egui::Context) {
@@ -481,18 +681,21 @@ impl AchlysSyncApp {
                 BgEvent::EnableWifiDone(res) => {
                     self.wifi_busy = None;
                     match res {
-                        Ok(target) => {
-                            if let Some((h, p_str)) = target.rsplit_once(':') {
-                                if let Ok(port) = p_str.parse::<u16>() {
-                                    self.remembered_wifi_endpoint = Some((h.to_string(), port));
+                        Ok(report) => {
+                            if let Some(ref target) = report.wifi_target {
+                                if let Some((h, p_str)) = target.rsplit_once(':') {
+                                    if let Ok(port) = p_str.parse::<u16>() {
+                                        self.remembered_wifi_endpoint = Some((h.to_string(), port));
+                                    }
                                 }
                             }
-                            info!("Hybrid USB + Wi-Fi enabled");
-                            self.wifi_feedback = Some((
-                                true,
-                                "Wi-Fi link enabled via USB. Both USB and Wi-Fi are now active for this phone.".into(),
-                            ));
-                            self.trigger_device_refresh(ctx.clone());
+                            if self.session.is_busy() {
+                                self.session.update_offload_serial(report.wifi_target.clone());
+                            }
+                            let msg = report.summary_message();
+                            info!("Link provisioning result: {}", msg);
+                            self.wifi_feedback = Some((true, msg));
+                            self.trigger_device_refresh(ctx.clone(), true, true);
                         }
                         Err(err) => {
                             self.wifi_feedback = Some((false, err));
@@ -506,7 +709,7 @@ impl AchlysSyncApp {
                             info!("Wireless pairing outcome: {}", msg);
                             self.wifi_feedback = Some((true, msg));
                             self.selected_pairing_service = None;
-                            self.trigger_device_refresh(ctx.clone());
+                            self.trigger_device_refresh(ctx.clone(), true, true);
                         }
                         Err(err) => {
                             self.wifi_feedback = Some((false, err));
@@ -518,7 +721,7 @@ impl AchlysSyncApp {
                     match res {
                         Ok(_) => {
                             self.wifi_feedback = Some((true, "Wireless device connected".into()));
-                            self.trigger_device_refresh(ctx.clone());
+                            self.trigger_device_refresh(ctx.clone(), true, true);
                         }
                         Err(err) => {
                             self.wifi_feedback = Some((false, err));
@@ -529,8 +732,8 @@ impl AchlysSyncApp {
                     self.wifi_busy = None;
                     match res {
                         Ok(()) => {
-                            self.wifi_feedback = Some((true, "Wireless device disconnected".into()));
-                            self.trigger_device_refresh(ctx.clone());
+                            self.wifi_feedback = Some((true, "Wireless link disconnected".into()));
+                            self.trigger_device_refresh(ctx.clone(), true, false);
                         }
                         Err(err) => {
                             self.wifi_feedback = Some((false, err));
@@ -543,9 +746,36 @@ impl AchlysSyncApp {
 
     fn pull_latest_video_frame(&mut self, ctx: &egui::Context) {
         let slot = self.session.latest_frame_slot();
-        let recycle = self.recycled_image.take();
-        if let Some(frame) = slot.take_if_newer(self.last_frame_seq, recycle) {
+
+        // Recycle any retired Arc<ColorImage> once egui has released the previous GPU upload reference.
+        let mut first_spare: Option<egui::ColorImage> = None;
+        let retired_count = self.retired_images.len();
+        for _ in 0..retired_count {
+            if let Some(arc_img) = self.retired_images.pop_front() {
+                match Arc::try_unwrap(arc_img) {
+                    Ok(raw) => {
+                        if first_spare.is_none() {
+                            first_spare = Some(raw);
+                        } else {
+                            slot.return_spare(raw);
+                        }
+                    }
+                    Err(still_shared) => {
+                        if self.retired_images.len() < MAX_RETIRED_IMAGES {
+                            self.retired_images.push_back(still_shared);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(frame) = slot.take_if_newer(self.last_frame_seq, first_spare) {
             self.last_frame_seq = frame.seq;
+            if let Some(prev_active) = self.active_frame_image.replace(Arc::clone(&frame.image)) {
+                if self.retired_images.len() < MAX_RETIRED_IMAGES {
+                    self.retired_images.push_back(prev_active);
+                }
+            }
             if let Some(tex) = self.mirror_texture.as_mut() {
                 tex.set(frame.image, egui::TextureOptions::LINEAR);
             } else {
@@ -562,10 +792,15 @@ impl AchlysSyncApp {
 impl eframe::App for AchlysSyncApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
+        self.apply_always_on_top(ctx);
         self.poll_background_events(ctx);
 
         let session_snap = self.session.snapshot();
-        if matches!(session_snap.phase, SessionPhase::Active) {
+        self.handle_global_hotkeys(ctx, &session_snap);
+
+        let is_streaming = matches!(session_snap.phase, SessionPhase::Active);
+        if is_streaming {
+            // Never pause frame pulls when unfocused/minimized so OBS Window Capture stays live.
             self.pull_latest_video_frame(ctx);
             if self.input_controller.is_none() {
                 self.sync_input_controller();
@@ -574,16 +809,20 @@ impl eframe::App for AchlysSyncApp {
             if self.input_controller.is_some() {
                 self.input_controller = None;
             }
+            self.clean_mode = false;
+            self.privacy_shield = false;
+            self.phone_screen_off = false;
         }
 
-        if self.active_view == ActiveView::Settings
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-        {
-            self.active_view = ActiveView::Dashboard;
-        }
-
-        if !self.scanning_devices && self.last_refresh_at.elapsed() >= AUTO_REFRESH_INTERVAL {
-            self.trigger_device_refresh(ctx.clone());
+        if !self.scanning_devices {
+            if is_streaming {
+                if self.last_refresh_at.elapsed() >= ACTIVE_REFRESH_INTERVAL {
+                    self.trigger_device_refresh(ctx.clone(), false, false);
+                }
+            } else if self.last_refresh_at.elapsed() >= IDLE_REFRESH_INTERVAL {
+                let measure_rtt = self.last_rtt_at.elapsed() >= IDLE_RTT_INTERVAL;
+                self.trigger_device_refresh(ctx.clone(), true, measure_rtt);
+            }
         }
         ctx.request_repaint_after(Duration::from_millis(500));
     }
@@ -592,22 +831,30 @@ impl eframe::App for AchlysSyncApp {
         let ctx = ui.ctx().clone();
         let pal = Palette::for_theme(self.settings.theme);
         let session_snap = self.session.snapshot();
+        let show_clean_stage = self.clean_mode
+            && self.active_view == ActiveView::Dashboard
+            && matches!(session_snap.phase, SessionPhase::Active);
 
-        self.render_header(ui, &ctx, &pal, &session_snap);
+        if !show_clean_stage {
+            self.render_header(ui, &ctx, &pal, &session_snap);
 
-        if !self.startup_warnings.is_empty() {
-            egui::Panel::top("startup_warnings")
-                .frame(
-                    egui::Frame::new()
-                        .fill(pal.card)
-                        .inner_margin(egui::Margin::symmetric(14, 8))
-                        .stroke(egui::Stroke::new(1.0, pal.status_err)),
-                )
-                .show(ui, |ui| {
-                    for w in &self.startup_warnings {
-                        ui.colored_label(pal.status_err, format!("Runtime dependency issue: {w}"));
-                    }
-                });
+            if !self.startup_warnings.is_empty() {
+                egui::Panel::top("startup_warnings")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(pal.card)
+                            .inner_margin(egui::Margin::symmetric(14, 8))
+                            .stroke(egui::Stroke::new(1.0, pal.status_err)),
+                    )
+                    .show(ui, |ui| {
+                        for w in &self.startup_warnings {
+                            ui.colored_label(
+                                pal.status_err,
+                                format!("Runtime dependency issue: {w}"),
+                            );
+                        }
+                    });
+            }
         }
 
         match self.active_view {
@@ -623,31 +870,40 @@ impl eframe::App for AchlysSyncApp {
                     });
             }
             ActiveView::Dashboard => {
-                egui::Panel::left("device_panel")
-                    .resizable(true)
-                    .default_size(340.0)
-                    .min_size(290.0)
-                    .max_size(430.0)
-                    .frame(
-                        egui::Frame::new()
-                            .fill(pal.panel)
-                            .inner_margin(egui::Margin::same(14))
-                            .stroke(egui::Stroke::new(1.0, pal.border)),
-                    )
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            self.render_device_panel(ui, &ctx, &pal, &session_snap);
+                if !show_clean_stage {
+                    egui::Panel::left("device_panel")
+                        .resizable(true)
+                        .default_size(340.0)
+                        .min_size(290.0)
+                        .max_size(430.0)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(pal.panel)
+                                .inner_margin(egui::Margin::same(14))
+                                .stroke(egui::Stroke::new(1.0, pal.border)),
+                        )
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                self.render_device_panel(ui, &ctx, &pal, &session_snap);
+                            });
                         });
-                    });
+                }
 
+                let stage_margin = if show_clean_stage { 0 } else { 0 };
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::new()
                             .fill(pal.stage)
-                            .inner_margin(egui::Margin::same(0)),
+                            .inner_margin(egui::Margin::same(stage_margin)),
                     )
                     .show(ui, |ui| {
-                        self.render_mirror_viewer(ui, &ctx, &pal, &session_snap);
+                        self.render_mirror_viewer(
+                            ui,
+                            &ctx,
+                            &pal,
+                            &session_snap,
+                            show_clean_stage,
+                        );
                     });
             }
         }
@@ -656,6 +912,11 @@ impl eframe::App for AchlysSyncApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         info!("Achlys Sync closing; stopping active session and cleaning up resources");
         self.stop_mirroring();
+        if self.settings.stop_adb_on_exit {
+            if let Some(ref adb) = self.adb {
+                adb.kill_server_blocking();
+            }
+        }
     }
 }
 
@@ -689,20 +950,39 @@ impl AchlysSyncApp {
                     ui.add_space(12.0);
 
                     let (dot_color, status_text) = match &session_snap.phase {
-                        SessionPhase::Active => (
-                            pal.status_ok,
-                            format!(
-                                "Mirroring live ({})",
-                                session_snap.metrics.transport_type.label()
-                            ),
-                        ),
+                        SessionPhase::Active => {
+                            if session_snap.metrics.multi_link_active {
+                                (
+                                    pal.status_ok,
+                                    "Mirroring live (Dual-Link: USB Video + Wi-Fi Audio)".into(),
+                                )
+                            } else {
+                                (
+                                    pal.status_ok,
+                                    format!(
+                                        "Mirroring live ({})",
+                                        session_snap.metrics.transport_type.label()
+                                    ),
+                                )
+                            }
+                        }
                         SessionPhase::Starting(_) => (pal.status_warn, "Connecting stream".into()),
                         SessionPhase::Stopping => (pal.status_warn, "Stopping stream".into()),
                         SessionPhase::Error(_) => (pal.status_err, "Session error".into()),
                         SessionPhase::Idle => {
                             if let Some(ref dev) = self.discovery.active_device {
-                                if dev.has_dual_transport() {
-                                    (pal.status_ok, "Hybrid USB + Wi-Fi ready".into())
+                                if dev.usb_serial.is_some()
+                                    && dev.wifi_serial.is_some()
+                                    && dev.bt_pan_serial.is_some()
+                                {
+                                    (pal.status_ok, "Tri-Link ready (USB + Wi-Fi + BT PAN)".into())
+                                } else if dev.has_concurrent_offload_pair() {
+                                    (
+                                        pal.status_ok,
+                                        "Dual-Link Offload ready (USB + Wi-Fi)".into(),
+                                    )
+                                } else if dev.has_dual_transport() {
+                                    (pal.status_ok, dev.transport_label())
                                 } else {
                                     (pal.status_ok, format!("{} connected", dev.connection_type.label()))
                                 }
@@ -790,7 +1070,7 @@ impl AchlysSyncApp {
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
-                            self.trigger_device_refresh(ctx.clone());
+                            self.trigger_device_refresh(ctx.clone(), true, true);
                         }
                     });
                 });
@@ -825,7 +1105,7 @@ impl AchlysSyncApp {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        self.trigger_device_refresh(ctx.clone());
+                        self.trigger_device_refresh(ctx.clone(), true, true);
                     }
                 });
             ui.add_space(10.0);
@@ -860,7 +1140,7 @@ impl AchlysSyncApp {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        self.trigger_device_refresh(ctx.clone());
+                        self.trigger_device_refresh(ctx.clone(), true, true);
                     }
                 });
         } else if let Some(offline_serial) = offline_serial {
@@ -881,7 +1161,7 @@ impl AchlysSyncApp {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        self.trigger_device_refresh(ctx.clone());
+                        self.trigger_device_refresh(ctx.clone(), true, true);
                     }
                 });
         } else {
@@ -945,7 +1225,7 @@ impl AchlysSyncApp {
                             .selectable_value(&mut self.selected_hw_serial, Some(hw), label)
                             .changed()
                         {
-                            self.trigger_device_refresh(ctx.clone());
+                            self.trigger_device_refresh(ctx.clone(), true, true);
                         }
                     }
                 });
@@ -969,24 +1249,28 @@ impl AchlysSyncApp {
                             SessionPhase::Idle => (dev.auth_state.status_label(), pal.status_ok),
                         };
 
-                        let transport_display = if matches!(session_snap.phase, SessionPhase::Active) {
-                            if dev.has_dual_transport() {
-                                match session_snap.metrics.transport_type {
-                                    ConnectionType::Usb => "USB + Wi-Fi (USB active)",
-                                    ConnectionType::Wifi => "USB + Wi-Fi (Wi-Fi active)",
+                        let transport_display: String =
+                            if matches!(session_snap.phase, SessionPhase::Active) {
+                                if session_snap.metrics.multi_link_active {
+                                    "Dual-Link (USB Video + Wi-Fi Audio)".into()
+                                } else if dev.has_dual_transport() {
+                                    format!(
+                                        "{} ({} active)",
+                                        dev.transport_label(),
+                                        session_snap.metrics.transport_type.label()
+                                    )
+                                } else {
+                                    session_snap.metrics.transport_type.label().into()
                                 }
                             } else {
-                                session_snap.metrics.transport_type.label()
-                            }
-                        } else {
-                            dev.transport_label()
-                        };
+                                dev.transport_label()
+                            };
 
                         let rows = [
                             ("Device Name", dev.name.as_str()),
                             ("Device Model", dev.model.as_str()),
                             ("Android Version", dev.android_version.as_str()),
-                            ("Transport", transport_display),
+                            ("Transport", transport_display.as_str()),
                         ];
                         for (label, value) in rows {
                             ui.label(egui::RichText::new(label).size(12.5).color(pal.text_secondary));
@@ -1017,9 +1301,18 @@ impl AchlysSyncApp {
                 let busy = self.wifi_busy.is_some();
                 let is_streaming = matches!(session_snap.phase, SessionPhase::Active);
 
-                if let (Some(usb), Some(wifi)) = (&dev.usb_serial, &dev.wifi_serial) {
+                if dev.has_dual_transport() {
+                    let link_header = if dev.has_concurrent_offload_pair() {
+                        if self.settings.multi_link_offload {
+                            "Tri-Link / Dual-Link Offload (USB Video + Wi-Fi Audio)"
+                        } else {
+                            "Multi-Link Ready (Switch Live or Enable Offload in Settings)"
+                        }
+                    } else {
+                        "Multi-Link Standby (Switch Live)"
+                    };
                     ui.label(
-                        egui::RichText::new("Hybrid Link (USB + Wi-Fi active on same phone)")
+                        egui::RichText::new(link_header)
                             .size(12.0)
                             .strong()
                             .color(pal.accent_focus),
@@ -1031,59 +1324,109 @@ impl AchlysSyncApp {
                         dev.connection_type
                     };
                     ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .selectable_label(active_type == ConnectionType::Usb, "Use USB")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.transport_priority = PreferredTransport::AutoUsbFirst;
-                            if is_streaming {
-                                self.session.switch_transport(usb.clone());
-                            } else {
-                                self.trigger_device_refresh(ctx.clone());
+                        if let Some(ref usb) = dev.usb_serial {
+                            let label = fmt_link_rtt("Use USB", dev.usb_rtt_ms);
+                            if ui
+                                .selectable_label(active_type == ConnectionType::Usb, label)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.settings.transport_priority = PreferredTransport::AutoFastestFirst;
+                                self.settings.save();
+                                if is_streaming {
+                                    self.session.switch_transport(usb.clone());
+                                } else {
+                                    self.trigger_device_refresh(ctx.clone(), true, true);
+                                }
                             }
                         }
-                        if ui
-                            .selectable_label(active_type == ConnectionType::Wifi, "Use Wi-Fi")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.transport_priority = PreferredTransport::WifiFirst;
-                            if is_streaming {
-                                self.session.switch_transport(wifi.clone());
-                            } else {
-                                self.trigger_device_refresh(ctx.clone());
+                        if let Some(ref wifi) = dev.wifi_serial {
+                            let label = fmt_link_rtt("Use Wi-Fi", dev.wifi_rtt_ms);
+                            if ui
+                                .selectable_label(active_type == ConnectionType::Wifi, label)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.settings.transport_priority = PreferredTransport::WifiFirst;
+                                self.settings.save();
+                                if is_streaming {
+                                    self.session.switch_transport(wifi.clone());
+                                } else {
+                                    self.trigger_device_refresh(ctx.clone(), true, true);
+                                }
                             }
                         }
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("Drop Wi-Fi"))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            self.trigger_wifi_disconnect(wifi.clone(), ctx.clone());
+                        if let Some(ref bt) = dev.bt_pan_serial {
+                            let label = fmt_link_rtt("Use BT PAN", dev.bt_pan_rtt_ms);
+                            if ui
+                                .selectable_label(active_type == ConnectionType::BluetoothPan, label)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.settings.transport_priority =
+                                    PreferredTransport::BluetoothPanFirst;
+                                self.settings.save();
+                                if is_streaming {
+                                    self.session.switch_transport(bt.clone());
+                                } else {
+                                    self.trigger_device_refresh(ctx.clone(), true, true);
+                                }
+                            }
+                        }
+                        if let Some(ref usb) = dev.usb_serial {
+                            if dev.wifi_serial.is_none() || dev.bt_pan_serial.is_none() {
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Scan Wi-Fi + BT"))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.trigger_enable_all_links_from_usb(
+                                        usb.clone(),
+                                        ctx.clone(),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(ref wifi) = dev.wifi_serial {
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("Drop Wi-Fi"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.trigger_wifi_disconnect(wifi.clone(), ctx.clone());
+                            }
+                        }
+                        if let Some(ref bt) = dev.bt_pan_serial {
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("Drop BT"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.trigger_wifi_disconnect(bt.clone(), ctx.clone());
+                            }
                         }
                     });
                 } else if let Some(ref usb) = dev.usb_serial {
                     let bridge_btn = egui::Button::new(
-                        egui::RichText::new("Enable Wi-Fi via USB").color(pal.accent_text),
+                        egui::RichText::new("Combine USB + Wi-Fi (+BT)").color(pal.accent_text),
                     )
                     .fill(pal.accent);
                     if ui
                         .add_enabled(!busy, bridge_btn)
-                        .on_hover_text("Automatically configures wireless ADB over this USB cable without needing any IP address, so you can combine or unplug USB anytime.")
+                        .on_hover_text("Enables wireless ADB and probes Bluetooth PAN over this USB cable so Video+Control run on USB while Audio offloads to Wi-Fi.")
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        self.trigger_enable_wifi_from_usb(usb.clone(), ctx.clone());
+                        self.trigger_enable_all_links_from_usb(usb.clone(), ctx.clone());
                     }
-                } else if let Some(ref wifi) = dev.wifi_serial {
+                } else if let Some(wireless) = dev.wifi_serial.as_ref().or(dev.bt_pan_serial.as_ref()) {
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(!busy, egui::Button::new("Disconnect Wi-Fi"))
+                            .add_enabled(!busy, egui::Button::new("Disconnect Wireless"))
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
-                            self.trigger_wifi_disconnect(wifi.clone(), ctx.clone());
+                            self.trigger_wifi_disconnect(wireless.clone(), ctx.clone());
                         }
                     });
                 }
@@ -1098,18 +1441,18 @@ impl AchlysSyncApp {
     ) {
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("Wireless Sync (No IP Required)")
+                egui::RichText::new("Wireless & Bluetooth Links")
                     .size(14.0)
                     .strong()
                     .color(pal.text_primary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(!self.scanning_devices, egui::Button::new("Scan Wi-Fi"))
+                    .add_enabled(!self.scanning_devices, egui::Button::new("Scan Links"))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    self.trigger_device_refresh(ctx.clone());
+                    self.trigger_device_refresh(ctx.clone(), true, true);
                 }
             });
         });
@@ -1263,6 +1606,74 @@ impl AchlysSyncApp {
             }
         }
 
+        ui.add_space(10.0);
+        egui::Frame::new()
+            .fill(pal.card)
+            .stroke(egui::Stroke::new(1.0, pal.border))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                let radio_status = if self.discovery.bluetooth_has_radio {
+                    "Bluetooth Radio Active"
+                } else {
+                    "No Bluetooth Radio Detected"
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Bluetooth (Paired Phone & PAN)")
+                            .size(12.5)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let col = if self.discovery.bluetooth_has_radio {
+                            pal.status_ok
+                        } else {
+                            pal.text_secondary
+                        };
+                        ui.label(egui::RichText::new(radio_status).size(11.0).color(col));
+                    });
+                });
+                ui.add_space(4.0);
+                if self.discovery.bluetooth_devices.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "No paired Bluetooth devices found on Windows. Pair your phone and enable Bluetooth Tethering on Android for routerless BT PAN ADB backup.",
+                        )
+                        .size(11.5)
+                        .color(pal.text_secondary),
+                    );
+                } else {
+                    for bt in self.discovery.bluetooth_devices.iter().take(4) {
+                        ui.horizontal(|ui| {
+                            let badge = if bt.connected {
+                                ("Connected", pal.status_ok)
+                            } else if bt.authenticated {
+                                ("Paired", pal.text_secondary)
+                            } else {
+                                ("Unpaired", pal.status_warn)
+                            };
+                            let kind = if bt.is_phone { " [Phone]" } else { "" };
+                            ui.label(
+                                egui::RichText::new(format!("{}{}", bt.name, kind))
+                                    .size(12.0)
+                                    .color(pal.text_primary),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new(badge.0).size(11.0).color(badge.1));
+                            });
+                        });
+                    }
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Enable Bluetooth Tethering on phone to add BT PAN alongside USB + Wi-Fi offload.",
+                        )
+                        .size(11.0)
+                        .color(pal.text_secondary),
+                    );
+                }
+            });
+
         if let Some(ref msg) = self.wifi_busy {
             ui.add_space(8.0);
             ui.colored_label(pal.accent_focus, msg);
@@ -1280,32 +1691,70 @@ impl AchlysSyncApp {
         ctx: &egui::Context,
         pal: &Palette,
         session_snap: &SessionSnapshot,
+        show_clean_stage: bool,
     ) {
         match &session_snap.phase {
             SessionPhase::Active => {
-                egui::Panel::bottom("viewer_controls")
-                    .frame(
-                        egui::Frame::new()
-                            .fill(pal.panel)
-                            .inner_margin(egui::Margin::symmetric(12, 8))
-                            .stroke(egui::Stroke::new(1.0, pal.border)),
-                    )
-                    .show(ui, |ui| {
-                        self.render_viewer_controls(ui, pal, session_snap);
-                    });
+                if !show_clean_stage {
+                    egui::Panel::bottom("viewer_controls")
+                        .frame(
+                            egui::Frame::new()
+                                .fill(pal.panel)
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .stroke(egui::Stroke::new(1.0, pal.border)),
+                        )
+                        .show(ui, |ui| {
+                            self.render_viewer_controls(ui, ctx, pal, session_snap);
+                        });
+                }
 
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::new()
                             .fill(pal.stage)
-                            .inner_margin(egui::Margin::same(8)),
+                            .inner_margin(egui::Margin::same(if show_clean_stage { 0 } else { 8 })),
                     )
                     .show(ui, |ui| {
                         let avail = ui.available_rect_before_wrap();
                         let aw = session_snap.metrics.video_width;
                         let ah = session_snap.metrics.video_height;
 
-                        if let Some(ref tex) = self.mirror_texture {
+                        if self.privacy_shield {
+                            ui.centered_and_justified(|ui| {
+                                egui::Frame::new()
+                                    .fill(pal.panel)
+                                    .stroke(egui::Stroke::new(1.5, pal.accent_focus))
+                                    .inner_margin(egui::Margin::same(24))
+                                    .show(ui, |ui| {
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("STREAM PRIVACY SHIELD ACTIVE")
+                                                    .size(16.0)
+                                                    .strong()
+                                                    .color(pal.text_primary),
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Phone screen is hidden in viewer while audio & connection remain live.\nPress Ctrl+Shift+B to resume video.",
+                                                )
+                                                .size(12.5)
+                                                .color(pal.text_secondary),
+                                            );
+                                            if !show_clean_stage {
+                                                ui.add_space(10.0);
+                                                if ui
+                                                    .button("Resume Video")
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    self.privacy_shield = false;
+                                                }
+                                            }
+                                        });
+                                    });
+                            });
+                        } else if let Some(ref tex) = self.mirror_texture {
                             let content = compute_content_rect(avail, aw, ah);
                             let content_egui = content.to_egui_rect();
                             ui.painter().image(
@@ -1324,7 +1773,11 @@ impl AchlysSyncApp {
                                 egui::Sense::click_and_drag(),
                             );
                             if response.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ctx.set_cursor_icon(if self.input_locked {
+                                    egui::CursorIcon::Default
+                                } else {
+                                    egui::CursorIcon::PointingHand
+                                });
                             }
                             if let Some(ref mut ctrl) = self.input_controller {
                                 ctrl.handle_viewer_input(ui, &response, content, aw, ah);
@@ -1475,6 +1928,7 @@ impl AchlysSyncApp {
     fn render_viewer_controls(
         &mut self,
         ui: &mut egui::Ui,
+        ctx: &egui::Context,
         pal: &Palette,
         session_snap: &SessionSnapshot,
     ) {
@@ -1498,7 +1952,7 @@ impl AchlysSyncApp {
                 }
             }
             if ui
-                .button("Recent Apps")
+                .button("Recent")
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
@@ -1527,24 +1981,134 @@ impl AchlysSyncApp {
                 }
             }
 
+            if ui
+                .selectable_label(self.input_locked, "Lock Input")
+                .on_hover_text("View-only mode so clicks never hit Android (Ctrl+Shift+L)")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.input_locked = !self.input_locked;
+                if let Some(ref mut ctrl) = self.input_controller {
+                    ctrl.set_input_locked(self.input_locked);
+                }
+            }
+
+            if ui
+                .selectable_label(self.privacy_shield, "Privacy")
+                .on_hover_text("Hide viewer screen instantly during OTP/password entry (Ctrl+Shift+B)")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.privacy_shield = !self.privacy_shield;
+            }
+
+            let screen_btn_label = if self.phone_screen_off {
+                "Phone: Off"
+            } else {
+                "Phone: On"
+            };
+            if ui
+                .selectable_label(self.phone_screen_off, screen_btn_label)
+                .on_hover_text("Turn off physical Android panel to save battery & reduce heat while streaming")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                let next_power_on = self.phone_screen_off;
+                if let Some(ref ctrl) = self.input_controller {
+                    ctrl.trigger_display_power(next_power_on);
+                }
+                self.phone_screen_off = !self.phone_screen_off;
+            }
+
+            if ui
+                .button("Reset Video")
+                .on_hover_text("Request an immediate fresh IDR keyframe if video glitches")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                if let Some(ref ctrl) = self.input_controller {
+                    ctrl.trigger_reset_video();
+                }
+            }
+
+            if ui
+                .button("Paste Clip")
+                .on_hover_text("Paste current Windows clipboard text into Android (Ctrl+Shift+V)")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                if let Some(text) = read_windows_clipboard_utf8() {
+                    if let Some(ref ctrl) = self.input_controller {
+                        ctrl.trigger_set_clipboard(text, true);
+                    }
+                }
+            }
+
+            if ui
+                .button("OBS Clean (F11)")
+                .on_hover_text("Hide panels for clean OBS Window Capture (press F11 to restore)")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.clean_mode = true;
+            }
+
+            if session_snap.metrics.video_width > 0
+                && session_snap.metrics.video_height > 0
+                && ui
+                    .button("Fit Window")
+                    .on_hover_text("Resize window cleanly to phone aspect ratio")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+            {
+                self.fit_window_to_aspect(
+                    ctx,
+                    session_snap.metrics.video_width,
+                    session_snap.metrics.video_height,
+                );
+            }
+
             if let Some(ref dev) = self.discovery.active_device {
                 if dev.has_dual_transport() {
                     ui.separator();
                     let cur_type = session_snap.metrics.transport_type;
-                    let (btn_label, target) = match cur_type {
-                        ConnectionType::Usb => ("Switch to Wi-Fi", dev.wifi_serial.clone()),
-                        ConnectionType::Wifi => ("Switch to USB", dev.usb_serial.clone()),
+                    let target_opt = match cur_type {
+                        ConnectionType::Usb => dev
+                            .wifi_serial
+                            .clone()
+                            .map(|s| ("Use Wi-Fi", s, PreferredTransport::WifiFirst))
+                            .or_else(|| {
+                                dev.bt_pan_serial
+                                    .clone()
+                                    .map(|s| ("Use BT PAN", s, PreferredTransport::BluetoothPanFirst))
+                            }),
+                        ConnectionType::Wifi => dev
+                            .usb_serial
+                            .clone()
+                            .map(|s| ("Use USB", s, PreferredTransport::AutoFastestFirst))
+                            .or_else(|| {
+                                dev.bt_pan_serial
+                                    .clone()
+                                    .map(|s| ("Use BT PAN", s, PreferredTransport::BluetoothPanFirst))
+                            }),
+                        ConnectionType::BluetoothPan => dev
+                            .usb_serial
+                            .clone()
+                            .map(|s| ("Use USB", s, PreferredTransport::AutoFastestFirst))
+                            .or_else(|| {
+                                dev.wifi_serial
+                                    .clone()
+                                    .map(|s| ("Use Wi-Fi", s, PreferredTransport::WifiFirst))
+                            }),
                     };
-                    if let Some(t) = target {
+                    if let Some((btn_label, t, next_prio)) = target_opt {
                         if ui
                             .button(btn_label)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
-                            self.transport_priority = match cur_type {
-                                ConnectionType::Usb => PreferredTransport::WifiFirst,
-                                ConnectionType::Wifi => PreferredTransport::AutoUsbFirst,
-                            };
+                            self.settings.transport_priority = next_prio;
+                            self.settings.save();
                             self.session.switch_transport(t);
                         }
                     }
@@ -1580,6 +2144,7 @@ impl AchlysSyncApp {
                 };
                 if ui
                     .button(mute_label)
+                    .on_hover_text("Mute/unmute stream audio (Ctrl+M)")
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
@@ -1603,8 +2168,13 @@ impl AchlysSyncApp {
                 if let Some(ref note) = session_snap.metrics.audio_note {
                     ui.colored_label(pal.status_warn, note);
                 } else if session_snap.metrics.audio_active {
+                    let audio_tag = if session_snap.metrics.multi_link_active {
+                        "Audio live (Wi-Fi)"
+                    } else {
+                        "Audio live"
+                    };
                     ui.label(
-                        egui::RichText::new("Audio live")
+                        egui::RichText::new(audio_tag)
                             .size(11.5)
                             .color(pal.status_ok),
                     );
@@ -1613,14 +2183,20 @@ impl AchlysSyncApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let res_text = if session_snap.metrics.video_width > 0 {
+                    let link_label = if session_snap.metrics.multi_link_active {
+                        "USB Video + Wi-Fi Audio"
+                    } else {
+                        session_snap.metrics.transport_type.label()
+                    };
                     format!(
-                        "{}x{} | {:.1} FPS | {:.1} ms | {} | {}",
+                        "{}x{} | {:.1} FPS | {:.1} ms | {} | {} | {}",
                         session_snap.metrics.video_width,
                         session_snap.metrics.video_height,
                         session_snap.metrics.fps,
                         session_snap.metrics.decode_latency_ms,
+                        session_snap.metrics.video_codec_label,
                         session_snap.metrics.decoder_backend,
-                        session_snap.metrics.transport_type.label(),
+                        link_label,
                     )
                 } else {
                     "Waiting for stream telemetry".into()
@@ -1641,7 +2217,7 @@ impl AchlysSyncApp {
         pal: &Palette,
         session_snap: &SessionSnapshot,
     ) {
-        ui.set_max_width(580.0);
+        ui.set_max_width(640.0);
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("Achlys Sync Settings")
@@ -1661,214 +2237,388 @@ impl AchlysSyncApp {
         });
         ui.add_space(6.0);
 
-        if matches!(
+        let is_streaming = matches!(
             session_snap.phase,
             SessionPhase::Active | SessionPhase::Starting(_)
-        ) {
-            ui.colored_label(
-                pal.status_warn,
-                "Stream parameter changes apply the next time you start mirroring.",
-            );
+        );
+        if is_streaming {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    pal.status_warn,
+                    "Video/codec/offload changes take effect on stream restart.",
+                );
+                if ui
+                    .button("Apply & Restart Stream")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    if self.settings.validate().is_ok() {
+                        self.settings.save();
+                    }
+                    self.session.reload_settings(self.settings.clone());
+                }
+            });
             ui.add_space(6.0);
         }
 
         let mut dirty = false;
         let mut live_audio_changed = false;
 
-        egui::Frame::new()
-            .fill(pal.panel)
-            .stroke(egui::Stroke::new(1.0, pal.border))
-            .inner_margin(egui::Margin::same(16))
-            .show(ui, |ui| {
-                egui::Grid::new("settings_grid")
-                    .num_columns(2)
-                    .spacing([20.0, 12.0])
-                    .show(ui, |ui| {
-                        ui.label("Resolution");
-                        egui::ComboBox::from_id_salt("res_combo")
-                            .selected_text(self.settings.resolution.label())
-                            .show_ui(ui, |ui| {
-                                for preset in [
-                                    ResolutionPreset::Native,
-                                    ResolutionPreset::Max1080p,
-                                    ResolutionPreset::Max720p,
-                                ] {
-                                    dirty |= ui
-                                        .selectable_value(
-                                            &mut self.settings.resolution,
-                                            preset,
-                                            preset.label(),
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Frame::new()
+                .fill(pal.panel)
+                .stroke(egui::Stroke::new(1.0, pal.border))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    egui::Grid::new("settings_grid")
+                        .num_columns(2)
+                        .spacing([20.0, 12.0])
+                        .show(ui, |ui| {
+                            ui.label("Performance Profile");
+                            ui.vertical(|ui| {
+                                egui::ComboBox::from_id_salt("quality_preset_combo")
+                                    .selected_text(self.settings.quality_preset.label())
+                                    .show_ui(ui, |ui| {
+                                        for preset in [
+                                            QualityPreset::Eco30,
+                                            QualityPreset::Balanced60,
+                                            QualityPreset::Sharp60,
+                                            QualityPreset::Pro120,
+                                            QualityPreset::Custom,
+                                        ] {
+                                            if ui
+                                                .selectable_label(
+                                                    self.settings.quality_preset == preset,
+                                                    format!("{} - {}", preset.label(), preset.summary()),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.settings.apply_preset(preset);
+                                                self.draft_bitrate_mbps = match self.settings.bitrate {
+                                                    BitrateMode::Automatic => 8,
+                                                    BitrateMode::ManualMbps(m) => m,
+                                                };
+                                                dirty = true;
+                                            }
+                                        }
+                                    });
+                                if self.settings.fps > 60 {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Note: 120 FPS requires a 120Hz+ phone panel and 120Hz+ PC monitor; some phones lock to 60Hz while the physical screen is turned off.",
                                         )
-                                        .changed();
+                                        .size(11.5)
+                                        .color(pal.text_secondary),
+                                    );
                                 }
                             });
-                        ui.end_row();
+                            ui.end_row();
 
-                        ui.label("Target FPS");
-                        dirty |= ui
-                            .add(
-                                egui::DragValue::new(&mut self.settings.fps)
-                                    .range(1..=240)
-                                    .suffix(" FPS"),
-                            )
-                            .changed();
-                        ui.end_row();
+                            ui.label("Resolution");
+                            egui::ComboBox::from_id_salt("res_combo")
+                                .selected_text(self.settings.resolution.label())
+                                .show_ui(ui, |ui| {
+                                    for preset in [
+                                        ResolutionPreset::Native,
+                                        ResolutionPreset::Max1080p,
+                                        ResolutionPreset::Max720p,
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings.resolution,
+                                                preset,
+                                                preset.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            self.settings.quality_preset = QualityPreset::Custom;
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
 
-                        ui.label("Bitrate");
-                        ui.horizontal(|ui| {
-                            let mut is_auto = matches!(self.settings.bitrate, BitrateMode::Automatic);
-                            if ui.checkbox(&mut is_auto, "Automatic (8 Mbps)").changed() {
-                                self.settings.bitrate = if is_auto {
-                                    BitrateMode::Automatic
-                                } else {
-                                    BitrateMode::ManualMbps(self.draft_bitrate_mbps.clamp(2, 50))
-                                };
+                            ui.label("Target FPS");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.settings.fps)
+                                        .range(1..=240)
+                                        .suffix(" FPS"),
+                                )
+                                .changed()
+                            {
+                                self.settings.quality_preset = QualityPreset::Custom;
                                 dirty = true;
                             }
-                            if !is_auto {
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut self.draft_bitrate_mbps)
-                                            .range(2..=50)
-                                            .suffix(" Mbps"),
-                                    )
-                                    .changed()
-                                {
-                                    self.settings.bitrate =
-                                        BitrateMode::ManualMbps(self.draft_bitrate_mbps);
+                            ui.end_row();
+
+                            ui.label("Bitrate");
+                            ui.horizontal(|ui| {
+                                let mut is_auto =
+                                    matches!(self.settings.bitrate, BitrateMode::Automatic);
+                                if ui.checkbox(&mut is_auto, "Automatic (8 Mbps)").changed() {
+                                    self.settings.bitrate = if is_auto {
+                                        BitrateMode::Automatic
+                                    } else {
+                                        BitrateMode::ManualMbps(
+                                            self.draft_bitrate_mbps.clamp(2, 50),
+                                        )
+                                    };
+                                    self.settings.quality_preset = QualityPreset::Custom;
                                     dirty = true;
                                 }
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("Audio Forwarding");
-                        ui.vertical(|ui| {
-                            if ui
-                                .checkbox(
-                                    &mut self.settings.audio_enabled,
-                                    "Enable Android audio stream (Android 11+)",
-                                )
-                                .changed()
-                            {
-                                dirty = true;
-                                live_audio_changed = true;
-                            }
-                            if ui
-                                .add_enabled(
-                                    self.settings.audio_enabled,
-                                    egui::Checkbox::new(
-                                        &mut self.settings.audio_dup,
-                                        "Also keep audio on phone speaker (Android 13+)",
-                                    ),
-                                )
-                                .changed()
-                            {
-                                dirty = true;
-                                live_audio_changed = true;
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("Connection Preference");
-                        egui::ComboBox::from_id_salt("conn_pref_combo")
-                            .selected_text(self.settings.connection_preference.label())
-                            .show_ui(ui, |ui| {
-                                for pref in [
-                                    ConnectionPreference::Any,
-                                    ConnectionPreference::UsbOnly,
-                                    ConnectionPreference::WifiOnly,
-                                ] {
+                                if !is_auto {
                                     if ui
-                                        .selectable_value(
-                                            &mut self.settings.connection_preference,
-                                            pref,
-                                            pref.label(),
+                                        .add(
+                                            egui::DragValue::new(&mut self.draft_bitrate_mbps)
+                                                .range(2..=50)
+                                                .suffix(" Mbps"),
                                         )
                                         .changed()
                                     {
+                                        self.settings.bitrate =
+                                            BitrateMode::ManualMbps(self.draft_bitrate_mbps);
+                                        self.settings.quality_preset = QualityPreset::Custom;
                                         dirty = true;
-                                        self.trigger_device_refresh(ctx.clone());
                                     }
                                 }
                             });
-                        ui.end_row();
+                            ui.end_row();
 
-                        ui.label("USB + Wi-Fi Failover");
-                        dirty |= ui
-                            .checkbox(
-                                &mut self.settings.hybrid_failover,
-                                "Auto-switch to Wi-Fi if USB disconnects mid-session",
-                            )
-                            .changed();
-                        ui.end_row();
+                            ui.label("Video Codec");
+                            egui::ComboBox::from_id_salt("video_codec_combo")
+                                .selected_text(self.settings.video_codec.label())
+                                .show_ui(ui, |ui| {
+                                    for codec in [VideoCodecMode::H264, VideoCodecMode::H265] {
+                                        dirty |= ui
+                                            .selectable_value(
+                                                &mut self.settings.video_codec,
+                                                codec,
+                                                codec.label(),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                            ui.end_row();
 
-                        ui.label("Hardware Decoding");
-                        egui::ComboBox::from_id_salt("hwdec_combo")
-                            .selected_text(self.settings.hw_decode.label())
-                            .show_ui(ui, |ui| {
-                                for mode in [HwDecodeMode::Automatic, HwDecodeMode::SoftwareOnly] {
-                                    dirty |= ui
-                                        .selectable_value(
-                                            &mut self.settings.hw_decode,
-                                            mode,
-                                            mode.label(),
-                                        )
-                                        .changed();
+                            ui.label("Capture Orientation");
+                            egui::ComboBox::from_id_salt("capture_orient_combo")
+                                .selected_text(self.settings.capture_orientation.label())
+                                .show_ui(ui, |ui| {
+                                    for mode in [
+                                        CaptureOrientationMode::Unlocked,
+                                        CaptureOrientationMode::LockCurrent,
+                                        CaptureOrientationMode::LockLandscape,
+                                        CaptureOrientationMode::LockPortrait,
+                                    ] {
+                                        dirty |= ui
+                                            .selectable_value(
+                                                &mut self.settings.capture_orientation,
+                                                mode,
+                                                mode.label(),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Audio Forwarding");
+                            ui.vertical(|ui| {
+                                if ui
+                                    .checkbox(
+                                        &mut self.settings.audio_enabled,
+                                        "Enable Android audio stream (Android 11+)",
+                                    )
+                                    .changed()
+                                {
+                                    dirty = true;
+                                    live_audio_changed = true;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.settings.audio_enabled,
+                                        egui::Checkbox::new(
+                                            &mut self.settings.audio_dup,
+                                            "Also keep audio on phone speaker (Android 13+)",
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    dirty = true;
+                                    live_audio_changed = true;
                                 }
                             });
-                        ui.end_row();
+                            ui.end_row();
 
-                        ui.label("Start on Connect");
-                        dirty |= ui
-                            .checkbox(
-                                &mut self.settings.start_on_connect,
-                                "Automatically start mirroring when an authorized device connects",
-                            )
-                            .changed();
-                        ui.end_row();
+                            ui.label("Connection Preference");
+                            egui::ComboBox::from_id_salt("conn_pref_combo")
+                                .selected_text(self.settings.connection_preference.label())
+                                .show_ui(ui, |ui| {
+                                    for pref in [
+                                        ConnectionPreference::Any,
+                                        ConnectionPreference::UsbOnly,
+                                        ConnectionPreference::WifiOnly,
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings.connection_preference,
+                                                pref,
+                                                pref.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            dirty = true;
+                                            self.trigger_device_refresh(ctx.clone(), true, true);
+                                        }
+                                    }
+                                });
+                            ui.end_row();
 
-                        ui.label("Appearance");
-                        ui.horizontal(|ui| {
-                            if ui
-                                .selectable_value(&mut self.settings.theme, ThemeMode::Dark, "Dark")
-                                .changed()
-                            {
-                                dirty = true;
-                            }
-                            if ui
-                                .selectable_value(&mut self.settings.theme, ThemeMode::Light, "Light")
-                                .changed()
-                            {
-                                dirty = true;
-                            }
+                            ui.label("Multi-Link Offload");
+                            dirty |= ui
+                                .checkbox(
+                                    &mut self.settings.multi_link_offload,
+                                    "Send Audio over Wi-Fi concurrently while Video+Control run on USB",
+                                )
+                                .changed();
+                            ui.end_row();
+
+                            ui.label("Transport Priority");
+                            egui::ComboBox::from_id_salt("transport_priority_combo")
+                                .selected_text(self.settings.transport_priority.label())
+                                .show_ui(ui, |ui| {
+                                    for prio in [
+                                        PreferredTransport::AutoFastestFirst,
+                                        PreferredTransport::WifiFirst,
+                                        PreferredTransport::BluetoothPanFirst,
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings.transport_priority,
+                                                prio,
+                                                prio.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            dirty = true;
+                                            self.trigger_device_refresh(ctx.clone(), true, true);
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Link Failover");
+                            dirty |= ui
+                                .checkbox(
+                                    &mut self.settings.hybrid_failover,
+                                    "Auto-switch to Wi-Fi / BT PAN if primary link disconnects mid-session",
+                                )
+                                .changed();
+                            ui.end_row();
+
+                            ui.label("Show Touches");
+                            dirty |= ui
+                                .checkbox(
+                                    &mut self.settings.show_touches,
+                                    "Show tap dots on Android screen while interacting (tutorial mode)",
+                                )
+                                .changed();
+                            ui.end_row();
+
+                            ui.label("Hardware Decoding");
+                            egui::ComboBox::from_id_salt("hwdec_combo")
+                                .selected_text(self.settings.hw_decode.label())
+                                .show_ui(ui, |ui| {
+                                    for mode in
+                                        [HwDecodeMode::Automatic, HwDecodeMode::SoftwareOnly]
+                                    {
+                                        dirty |= ui
+                                            .selectable_value(
+                                                &mut self.settings.hw_decode,
+                                                mode,
+                                                mode.label(),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Behavior & Window");
+                            ui.vertical(|ui| {
+                                dirty |= ui
+                                    .checkbox(
+                                        &mut self.settings.start_on_connect,
+                                        "Automatically start mirroring when an authorized device connects",
+                                    )
+                                    .changed();
+                                dirty |= ui
+                                    .checkbox(
+                                        &mut self.settings.always_on_top,
+                                        "Keep Achlys Sync window Always on Top (Ctrl+Shift+T)",
+                                    )
+                                    .changed();
+                                dirty |= ui
+                                    .checkbox(
+                                        &mut self.settings.stop_adb_on_exit,
+                                        "Stop background adb.exe process when exiting Achlys Sync",
+                                    )
+                                    .changed();
+                            });
+                            ui.end_row();
+
+                            ui.label("Appearance");
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.theme,
+                                        ThemeMode::Dark,
+                                        "Dark",
+                                    )
+                                    .changed()
+                                {
+                                    dirty = true;
+                                }
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.theme,
+                                        ThemeMode::Light,
+                                        "Light",
+                                    )
+                                    .changed()
+                                {
+                                    dirty = true;
+                                }
+                            });
+                            ui.end_row();
                         });
-                        ui.end_row();
-                    });
-            });
+                });
 
-        if dirty {
-            if self.settings.validate().is_ok() {
-                self.settings.save();
+            if dirty {
+                if self.settings.validate().is_ok() {
+                    self.settings.save();
+                }
+                if live_audio_changed && is_streaming {
+                    self.session.reload_settings(self.settings.clone());
+                }
+                self.apply_theme(ctx);
+                self.apply_always_on_top(ctx);
             }
-            if live_audio_changed
-                && matches!(
-                    session_snap.phase,
-                    SessionPhase::Active | SessionPhase::Starting(_)
+
+            ui.add_space(16.0);
+            ui.label(
+                egui::RichText::new(
+                    "Achlys Sync runs 100% offline. No telemetry, cloud sync, or pairing credentials are stored or sent externally.",
                 )
-            {
-                self.session.reload_settings(self.settings.clone());
-            }
-            self.apply_theme(ctx);
-        }
+                .size(12.0)
+                .color(pal.text_secondary),
+            );
+        });
+    }
+}
 
-        ui.add_space(16.0);
-        ui.label(
-            egui::RichText::new(
-                "Achlys Sync runs 100% offline. No telemetry, cloud sync, or pairing credentials are stored or sent externally.",
-            )
-            .size(12.0)
-            .color(pal.text_secondary),
-        );
+fn fmt_link_rtt(label: &str, rtt_ms: Option<f32>) -> String {
+    match rtt_ms {
+        Some(ms) => format!("{label} ({ms:.1} ms)"),
+        None => label.to_string(),
     }
 }

@@ -1,10 +1,14 @@
 use crate::audio::player::AudioPlayer;
-use crate::mirror::protocol::{parse_packet_header, PacketHeader, CODEC_ID_OPUS, PACKET_HEADER_SIZE};
+use crate::mirror::protocol::{
+    parse_packet_header, PacketHeader, CODEC_ID_OPUS, PACKET_HEADER_SIZE,
+};
+use crate::state::metrics::PipelineCounters;
 use crate::state::{AppError, AppResult, AudioBufferMode};
 use std::ffi::{c_char, c_int, CStr};
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use tokio::io::AsyncReadExt;
+use std::time::Instant;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -91,6 +95,7 @@ pub struct AudioStreamConfig {
     pub muted: Arc<AtomicBool>,
     pub preferred_output_device: Option<String>,
     pub buffer_mode: AudioBufferMode,
+    pub counters: Arc<PipelineCounters>,
 }
 
 pub struct AudioPipeline;
@@ -100,7 +105,16 @@ impl AudioPipeline {
     /// Any device-side audio refusal or codec limitation is reported gracefully via `on_status`
     /// without interrupting the video pipeline.
     pub async fn run(
-        mut stream: TcpStream,
+        stream: TcpStream,
+        config: AudioStreamConfig,
+        cancel_rx: watch::Receiver<bool>,
+        on_status: impl FnMut(bool, Option<String>) + Send + 'static,
+    ) {
+        Self::run_stream(stream, config, cancel_rx, on_status).await;
+    }
+
+    pub async fn run_stream<R: AsyncRead + Unpin + Send>(
+        mut stream: R,
         config: AudioStreamConfig,
         mut cancel_rx: watch::Receiver<bool>,
         mut on_status: impl FnMut(bool, Option<String>) + Send + 'static,
@@ -120,11 +134,13 @@ impl AudioPipeline {
             return;
         }
 
-        let (mut player, sample_rate) = match AudioPlayer::start(
+        let counters = Arc::clone(&config.counters);
+        let (mut player, sample_rate) = match AudioPlayer::start_with_counters(
             config.volume_bits,
             config.muted,
             config.preferred_output_device.as_deref(),
             config.buffer_mode,
+            Some(Arc::clone(&counters)),
         ) {
             Ok(res) => res,
             Err(err) => {
@@ -185,16 +201,28 @@ impl AudioPipeline {
                 // Opus config metadata packet precedes raw 48kHz Opus access units.
                 continue;
             }
+            let dec_start = Instant::now();
             match decoder.decode_into(&payload[..len], &mut pcm_scratch) {
                 Ok(frames) if frames > 0 => {
+                    let dec_us = dec_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    counters
+                        .audio_packets_decoded
+                        .fetch_add(1, Ordering::Relaxed);
+                    counters
+                        .audio_last_decode_us
+                        .store(dec_us, Ordering::Relaxed);
                     if !logged_first_audio {
                         logged_first_audio = true;
-                        info!("Receiving and playing Android Opus audio frames ({} samples/frame)", frames);
+                        info!(
+                            "Receiving and playing Android Opus audio frames ({} samples/frame)",
+                            frames
+                        );
                     }
                     player.push_samples(&pcm_scratch[..frames * 2]);
                 }
                 Ok(_) => {}
                 Err(err) => {
+                    counters.audio_decode_errors.fetch_add(1, Ordering::Relaxed);
                     warn!("Audio packet decode warning: {}", err);
                 }
             }
@@ -219,8 +247,8 @@ fn c_err_to_string(buf: &[c_char]) -> String {
         .into_owned()
 }
 
-async fn read_exact_or_cancel(
-    stream: &mut TcpStream,
+async fn read_exact_or_cancel<R: AsyncRead + Unpin>(
+    stream: &mut R,
     buf: &mut [u8],
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> AppResult<()> {

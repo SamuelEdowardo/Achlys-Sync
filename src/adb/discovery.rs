@@ -231,14 +231,10 @@ impl AndroidDeviceInfo {
                 .wifi_serial
                 .as_deref()
                 .or(self.bt_pan_serial.as_deref()),
-            ConnectionType::Wifi => self
-                .usb_serial
-                .as_deref()
-                .or(self.bt_pan_serial.as_deref()),
-            ConnectionType::BluetoothPan => self
-                .usb_serial
-                .as_deref()
-                .or(self.wifi_serial.as_deref()),
+            ConnectionType::Wifi => self.usb_serial.as_deref().or(self.bt_pan_serial.as_deref()),
+            ConnectionType::BluetoothPan => {
+                self.usb_serial.as_deref().or(self.wifi_serial.as_deref())
+            }
         }
     }
 
@@ -246,7 +242,12 @@ impl AndroidDeviceInfo {
         &self,
         current: ConnectionType,
     ) -> Option<(&'static str, &str, PreferredTransport)> {
-        let candidates: [(&'static str, Option<&str>, ConnectionType, PreferredTransport); 3] = [
+        let candidates: [(
+            &'static str,
+            Option<&str>,
+            ConnectionType,
+            PreferredTransport,
+        ); 3] = [
             (
                 "Use USB",
                 self.usb_serial.as_deref(),
@@ -377,10 +378,7 @@ pub fn parse_adb_devices_with_bt_pan(
     let mut entries = Vec::new();
     for raw_line in output.lines() {
         let line = raw_line.trim();
-        if line.is_empty()
-            || line.starts_with("List of devices")
-            || line.starts_with('*')
-        {
+        if line.is_empty() || line.starts_with("List of devices") || line.starts_with('*') {
             continue;
         }
         let mut parts = line.split_whitespace();
@@ -426,10 +424,7 @@ pub fn parse_adb_mdns_services(output: &str) -> Vec<MdnsAdbService> {
     let mut services: Vec<MdnsAdbService> = Vec::new();
     for raw_line in output.lines() {
         let line = raw_line.trim();
-        if line.is_empty()
-            || line.starts_with("List of discovered")
-            || line.starts_with('*')
-        {
+        if line.is_empty() || line.starts_with("List of discovered") || line.starts_with('*') {
             continue;
         }
         let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -732,9 +727,8 @@ pub fn read_windows_clipboard_utf8() -> Option<String> {
     #[cfg(windows)]
     {
         let mut buf = vec![0u8; 65536];
-        let len = unsafe {
-            rm_read_clipboard_utf8(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int)
-        };
+        let len =
+            unsafe { rm_read_clipboard_utf8(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int) };
         if len > 0 {
             let slice = &buf[..(len as usize).min(buf.len())];
             let s = String::from_utf8_lossy(slice).to_string();

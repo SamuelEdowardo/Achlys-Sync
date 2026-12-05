@@ -80,10 +80,7 @@ fn test_config_packet_merger_prepends_sps_pps() {
     let merged = merger
         .push(false, vec![0, 0, 0, 1, 0x65, 0xAA])
         .expect("IDR frame should follow config");
-    assert_eq!(
-        merged,
-        vec![0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x65, 0xAA]
-    );
+    assert_eq!(merged, vec![0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x65, 0xAA]);
 
     // Subsequent frame should not repeat cached config.
     let next = merger.push(false, vec![1, 2, 3]).unwrap();
@@ -176,7 +173,10 @@ fn test_viewer_aspect_ratio_and_coordinate_mapping() {
     assert!((content.left - 442.5).abs() < 0.01);
 
     // Inside pillarbox padding must be rejected
-    assert_eq!(map_viewer_to_android(100.0, 350.0, content, 1080, 2400), None);
+    assert_eq!(
+        map_viewer_to_android(100.0, 350.0, content, 1080, 2400),
+        None
+    );
     // Top-left corner
     assert_eq!(
         map_viewer_to_android(content.left, content.top, content, 1080, 2400),
@@ -287,7 +287,9 @@ fn test_latest_frame_slot_drops_stale_frames() {
 
     // Unwrap sole Arc owner and recycle buffer cleanly; no newer frame should remain.
     let raw_spare = Arc::try_unwrap(latest.frame).expect("test owns sole Arc<VideoFrameBuffer>");
-    assert!(slot.take_if_newer(latest.seq, Some(raw_spare.data)).is_none());
+    assert!(slot
+        .take_if_newer(latest.seq, Some(raw_spare.data))
+        .is_none());
 }
 
 #[test]
@@ -314,7 +316,10 @@ fn test_settings_validation() {
 
     assert_eq!(VideoCodecMode::H265.scrcpy_arg_value(), "h265");
     assert!(VideoCodecMode::H265.is_hevc());
-    assert_eq!(CaptureOrientationMode::LockLandscape.scrcpy_arg(), Some("@90"));
+    assert_eq!(
+        CaptureOrientationMode::LockLandscape.scrcpy_arg(),
+        Some("@90")
+    );
 
     s.fps = 0;
     assert!(s.validate().is_err());
@@ -410,15 +415,27 @@ R58N1234ABC        device model:SM_A546E
     assert_eq!(dev.transport_label(), "USB (1ms) + Wi-Fi (6ms) + BT PAN");
     assert_eq!(
         dev.next_alternate_transport(ConnectionType::Usb),
-        Some(("Use Wi-Fi", "192.168.1.42:5555", PreferredTransport::WifiFirst))
+        Some((
+            "Use Wi-Fi",
+            "192.168.1.42:5555",
+            PreferredTransport::WifiFirst
+        ))
     );
     assert_eq!(
         dev.next_alternate_transport(ConnectionType::Wifi),
-        Some(("Use USB", "R58N1234ABC", PreferredTransport::AutoFastestFirst))
+        Some((
+            "Use USB",
+            "R58N1234ABC",
+            PreferredTransport::AutoFastestFirst
+        ))
     );
     assert_eq!(
         dev.next_alternate_transport(ConnectionType::BluetoothPan),
-        Some(("Use USB", "R58N1234ABC", PreferredTransport::AutoFastestFirst))
+        Some((
+            "Use USB",
+            "R58N1234ABC",
+            PreferredTransport::AutoFastestFirst
+        ))
     );
     let _legacy = parse_adb_devices_output("R58N1234ABC device");
 }

@@ -34,11 +34,7 @@ impl ContentRect {
 }
 
 /// Computes the largest centered rectangle inside `avail` that preserves `android_w / android_h`.
-pub fn compute_content_rect(
-    avail: egui::Rect,
-    android_w: u32,
-    android_h: u32,
-) -> ContentRect {
+pub fn compute_content_rect(avail: egui::Rect, android_w: u32, android_h: u32) -> ContentRect {
     let aw = avail.width().max(1.0);
     let ah = avail.height().max(1.0);
     if android_w == 0 || android_h == 0 {
@@ -277,9 +273,9 @@ impl InputController {
             return;
         }
 
-        let mapped = ui.input(|i| i.pointer.latest_pos()).and_then(|p| {
-            map_viewer_to_android(p.x, p.y, content_rect, android_w, android_h)
-        });
+        let mapped = ui
+            .input(|i| i.pointer.latest_pos())
+            .and_then(|p| map_viewer_to_android(p.x, p.y, content_rect, android_w, android_h));
 
         self.handle_pointer_input(ui, response, mapped);
         self.handle_scroll_input(ui, response, mapped);

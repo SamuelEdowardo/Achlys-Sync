@@ -1,7 +1,10 @@
+use crate::state::metrics::PipelineCounters;
 use crate::state::{AppError, AppResult, AudioBufferMode};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedBufferSize};
-use ringbuf::traits::{Consumer, Producer, Split};
+use cpal::{
+    BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedBufferSize,
+};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -9,6 +12,7 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 const TARGET_CHANNELS: u16 = 2;
+const HIGH_WATERMARK_PCT: usize = 85;
 
 /// Enumerates currently available Windows audio output device names cleanly.
 pub fn list_output_devices() -> Vec<String> {
@@ -32,6 +36,8 @@ pub fn list_output_devices() -> Vec<String> {
 pub struct AudioPlayer {
     producer: HeapProd<f32>,
     _stream: Stream,
+    sample_rate: u32,
+    counters: Option<Arc<PipelineCounters>>,
 }
 
 impl AudioPlayer {
@@ -40,6 +46,16 @@ impl AudioPlayer {
         muted: Arc<AtomicBool>,
         preferred_device: Option<&str>,
         buffer_mode: AudioBufferMode,
+    ) -> AppResult<(Self, u32)> {
+        Self::start_with_counters(volume_bits, muted, preferred_device, buffer_mode, None)
+    }
+
+    pub fn start_with_counters(
+        volume_bits: Arc<AtomicU32>,
+        muted: Arc<AtomicBool>,
+        preferred_device: Option<&str>,
+        buffer_mode: AudioBufferMode,
+        counters: Option<Arc<PipelineCounters>>,
     ) -> AppResult<(Self, u32)> {
         let host = cpal::default_host();
         let device = select_output_device(&host, preferred_device)?;
@@ -86,9 +102,12 @@ impl AudioPlayer {
             &device,
             &stream_config,
             channels,
-            consumer,
-            volume_bits,
-            muted,
+            PlaybackSink {
+                consumer,
+                volume_bits,
+                muted,
+                counters: counters.clone(),
+            },
         )?;
 
         stream
@@ -99,18 +118,66 @@ impl AudioPlayer {
             Self {
                 producer,
                 _stream: stream,
+                sample_rate,
+                counters,
             },
             sample_rate,
         ))
     }
 
     pub fn push_samples(&mut self, interleaved_stereo: &[f32]) {
-        // Drop excess if ring buffer is full rather than blocking or growing latency.
-        let _ = self.producer.push_slice(interleaved_stereo);
+        if interleaved_stereo.is_empty() {
+            return;
+        }
+        let cap = self.producer.capacity().get().max(1);
+        let occupied = self.producer.occupied_len();
+        let occ_pct = ((occupied * 100) / cap).min(100);
+        let est_ms_x10 = if self.sample_rate > 0 {
+            let frames = occupied as f64 / TARGET_CHANNELS as f64;
+            ((frames * 1000.0 / self.sample_rate as f64) * 10.0)
+                .round()
+                .clamp(0.0, u32::MAX as f64) as u32
+        } else {
+            0
+        };
+
+        if let Some(ref c) = self.counters {
+            c.audio_occupancy_pct
+                .store(occ_pct as u32, Ordering::Relaxed);
+            c.audio_latency_ms_x10.store(est_ms_x10, Ordering::Relaxed);
+        }
+
+        // Prevent permanent latency creep when network jitter bursts saturate the ring buffer.
+        if occ_pct >= HIGH_WATERMARK_PCT {
+            let frames_skipped = (interleaved_stereo.len() / TARGET_CHANNELS as usize) as u64;
+            if let Some(ref c) = self.counters {
+                c.audio_overflows.fetch_add(1, Ordering::Relaxed);
+                c.audio_trimmed_frames
+                    .fetch_add(frames_skipped.max(1), Ordering::Relaxed);
+            }
+            return;
+        }
+
+        let written = self.producer.push_slice(interleaved_stereo);
+        if written < interleaved_stereo.len() {
+            if let Some(ref c) = self.counters {
+                c.audio_overflows.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 
-fn select_output_device(host: &cpal::Host, preferred_device: Option<&str>) -> AppResult<cpal::Device> {
+struct PlaybackSink {
+    consumer: HeapCons<f32>,
+    volume_bits: Arc<AtomicU32>,
+    muted: Arc<AtomicBool>,
+    counters: Option<Arc<PipelineCounters>>,
+}
+
+fn select_output_device(
+    host: &cpal::Host,
+    preferred_device: Option<&str>,
+) -> AppResult<cpal::Device> {
     if let Some(target_name) = preferred_device.map(str::trim).filter(|s| !s.is_empty()) {
         let matched = host.output_devices().ok().and_then(|mut list| {
             list.find(|d| {
@@ -136,32 +203,16 @@ fn build_for_format(
     device: &cpal::Device,
     stream_config: &StreamConfig,
     channels: u16,
-    consumer: HeapCons<f32>,
-    volume_bits: Arc<AtomicU32>,
-    muted: Arc<AtomicBool>,
+    sink: PlaybackSink,
 ) -> AppResult<Stream> {
     match sample_format {
-        SampleFormat::F32 => {
-            build_stream::<f32>(device, stream_config, channels, consumer, volume_bits, muted)
-        }
-        SampleFormat::F64 => {
-            build_stream::<f64>(device, stream_config, channels, consumer, volume_bits, muted)
-        }
-        SampleFormat::I32 => {
-            build_stream::<i32>(device, stream_config, channels, consumer, volume_bits, muted)
-        }
-        SampleFormat::I16 => {
-            build_stream::<i16>(device, stream_config, channels, consumer, volume_bits, muted)
-        }
-        SampleFormat::U16 => {
-            build_stream::<u16>(device, stream_config, channels, consumer, volume_bits, muted)
-        }
-        SampleFormat::I8 => {
-            build_stream::<i8>(device, stream_config, channels, consumer, volume_bits, muted)
-        }
-        SampleFormat::U8 => {
-            build_stream::<u8>(device, stream_config, channels, consumer, volume_bits, muted)
-        }
+        SampleFormat::F32 => build_stream::<f32>(device, stream_config, channels, sink),
+        SampleFormat::F64 => build_stream::<f64>(device, stream_config, channels, sink),
+        SampleFormat::I32 => build_stream::<i32>(device, stream_config, channels, sink),
+        SampleFormat::I16 => build_stream::<i16>(device, stream_config, channels, sink),
+        SampleFormat::U16 => build_stream::<u16>(device, stream_config, channels, sink),
+        SampleFormat::I8 => build_stream::<i8>(device, stream_config, channels, sink),
+        SampleFormat::U8 => build_stream::<u8>(device, stream_config, channels, sink),
         other => Err(AppError::AudioError(format!(
             "Unsupported Windows audio sample format: {other:?}"
         ))),
@@ -172,9 +223,7 @@ fn build_stream<T>(
     device: &cpal::Device,
     config: &StreamConfig,
     out_channels: u16,
-    mut consumer: HeapCons<f32>,
-    volume_bits: Arc<AtomicU32>,
-    muted: Arc<AtomicBool>,
+    sink: PlaybackSink,
 ) -> AppResult<Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -184,6 +233,12 @@ where
     };
 
     let ch = out_channels as usize;
+    let PlaybackSink {
+        mut consumer,
+        volume_bits,
+        muted,
+        counters,
+    } = sink;
     let stream = device
         .build_output_stream(
             *config,
@@ -194,12 +249,16 @@ where
                     f32::from_bits(volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
                 };
 
+                let mut underrun = false;
                 if ch == 2 {
                     let mut tmp = [0.0f32; 512];
                     let mut offset = 0;
                     while offset < data.len() {
                         let chunk = (data.len() - offset).min(tmp.len());
                         let popped = consumer.pop_slice(&mut tmp[..chunk]);
+                        if popped < chunk {
+                            underrun = true;
+                        }
                         for i in 0..popped {
                             data[offset + i] = T::from_sample((tmp[i] * gain).clamp(-1.0, 1.0));
                         }
@@ -223,10 +282,16 @@ where
                                 *s = T::from_sample(v);
                             }
                         } else {
+                            underrun = true;
                             for s in frame.iter_mut() {
                                 *s = T::EQUILIBRIUM;
                             }
                         }
+                    }
+                }
+                if underrun {
+                    if let Some(ref c) = counters {
+                        c.audio_underruns.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             },

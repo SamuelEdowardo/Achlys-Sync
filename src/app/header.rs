@@ -140,7 +140,10 @@ impl AchlysSyncApp {
                         && dev.wifi_serial.is_some()
                         && dev.bt_pan_serial.is_some()
                     {
-                        (pal.status_ok, "Tri-Link ready (USB + Wi-Fi + BT PAN)".into())
+                        (
+                            pal.status_ok,
+                            "Tri-Link ready (USB + Wi-Fi + BT PAN)".into(),
+                        )
                     } else if dev.has_concurrent_offload_pair() {
                         (
                             pal.status_ok,

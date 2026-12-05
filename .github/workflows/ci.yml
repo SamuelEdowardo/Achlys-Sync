@@ -1,0 +1,47 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-build-and-test:
+    name: Format, Clippy, Test & Release Build (Windows x86_64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit and reliability tests (no hardware or external binary bundles required)
+        run: cargo test --test reliability_tests
+
+      - name: Run core protocol, ADB parsing, and layout tests (skip bundled external binary checks)
+        # Note: resources/ffmpeg/*.dll, resources/adb/*, and resources/scrcpy-server are excluded
+        # from git via .gitignore and validated during local release packaging.
+        run: >
+          cargo test --test core_tests --
+          --skip test_bundled_runtime_resources_and_ffmpeg_load
+          --skip test_opus_decoder_and_cpal_output
+
+      - name: Build release binary (Windows x86_64)
+        run: cargo build --release --locked

@@ -1,13 +1,16 @@
 use crate::mirror::protocol::CODEC_ID_H265;
 use crate::mirror::video::{PacketPool, VideoEvent};
+use crate::state::metrics::PipelineCounters;
 use crate::state::{AppError, AppResult, HwDecodeMode};
 use std::ffi::{c_char, c_int, c_void, CStr};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 const MAX_SPARE_FRAMES: usize = 4;
+const HW_MIDSTREAM_ERROR_FALLBACK_THRESHOLD: u32 = 12;
 
 const RM_PIX_NV12: c_int = 1;
 const RM_PIX_I420: c_int = 2;
@@ -45,6 +48,8 @@ extern "C" {
         err_len: c_int,
     ) -> *mut RmVideoDecoder;
     fn rm_video_decoder_hw_type(dec: *const RmVideoDecoder) -> c_int;
+    fn rm_video_decoder_is_hw(dec: *const RmVideoDecoder) -> c_int;
+    fn rm_video_decoder_flush(dec: *mut RmVideoDecoder);
     fn rm_video_decoder_decode(
         dec: *mut RmVideoDecoder,
         data: *const u8,
@@ -61,6 +66,7 @@ extern "C" {
 /// Checks that the bundled FFmpeg runtime DLLs load cleanly without blocking GUI startup.
 pub fn verify_ffmpeg_runtime() -> AppResult<()> {
     let mut err_buf = [0 as c_char; 256];
+    // SAFETY: `err_buf` is a fixed stack buffer whose capacity matches `err_len`.
     let rc = unsafe { rm_ffmpeg_init(err_buf.as_mut_ptr(), err_buf.len() as c_int) };
     if rc != 0 {
         return Err(AppError::DecoderError(c_err_to_string(&err_buf)));
@@ -109,10 +115,11 @@ impl VideoFrameBuffer {
         let h = height as usize;
         let cw = w.div_ceil(2);
         let ch = h.div_ceil(2);
+        let y_bytes = w.saturating_mul(h);
         match layout {
-            PixelLayout::Nv12 => w * h + (cw * 2) * ch,
-            PixelLayout::I420 => w * h + cw * ch * 2,
-            PixelLayout::Rgba => w * h * 4,
+            PixelLayout::Nv12 => y_bytes.saturating_add(cw.saturating_mul(2).saturating_mul(ch)),
+            PixelLayout::I420 => y_bytes.saturating_add(cw.saturating_mul(ch).saturating_mul(2)),
+            PixelLayout::Rgba => y_bytes.saturating_mul(4),
         }
     }
 
@@ -121,27 +128,30 @@ impl VideoFrameBuffer {
     }
 
     pub fn y_plane(&self) -> &[u8] {
-        let y_len = self.width as usize * self.height as usize;
+        let y_len = (self.width as usize).saturating_mul(self.height as usize);
         &self.data[..y_len.min(self.data.len())]
     }
 
     /// Returns `(u_or_uv_slice, optional_v_slice)` depending on NV12 vs I420 layout.
     pub fn chroma_planes(&self) -> (&[u8], Option<&[u8]>) {
-        let y_len = self.width as usize * self.height as usize;
+        let y_len = (self.width as usize).saturating_mul(self.height as usize);
         let (cw, ch) = self.chroma_dims();
         let cw = cw as usize;
         let ch = ch as usize;
         match self.layout {
             PixelLayout::Nv12 => {
-                let uv_len = cw * 2 * ch;
-                let end = (y_len + uv_len).min(self.data.len());
+                let uv_len = cw.saturating_mul(2).saturating_mul(ch);
+                let end = y_len.saturating_add(uv_len).min(self.data.len());
                 (&self.data[y_len.min(end)..end], None)
             }
             PixelLayout::I420 => {
-                let plane_len = cw * ch;
-                let u_end = (y_len + plane_len).min(self.data.len());
-                let v_end = (u_end + plane_len).min(self.data.len());
-                (&self.data[y_len.min(u_end)..u_end], Some(&self.data[u_end..v_end]))
+                let plane_len = cw.saturating_mul(ch);
+                let u_end = y_len.saturating_add(plane_len).min(self.data.len());
+                let v_end = u_end.saturating_add(plane_len).min(self.data.len());
+                (
+                    &self.data[y_len.min(u_end)..u_end],
+                    Some(&self.data[u_end..v_end]),
+                )
             }
             PixelLayout::Rgba => (&[], None),
         }
@@ -161,6 +171,7 @@ pub struct DecodedFrame {
 /// Older unrendered frames are dropped immediately and GPU-uploaded buffers return for reuse.
 pub struct LatestFrameSlot {
     inner: Mutex<LatestSlotInner>,
+    counters: Option<Arc<PipelineCounters>>,
 }
 
 struct LatestSlotInner {
@@ -171,12 +182,21 @@ struct LatestSlotInner {
 
 impl LatestFrameSlot {
     pub fn new() -> Self {
+        Self::build(None)
+    }
+
+    pub fn with_counters(counters: Arc<PipelineCounters>) -> Self {
+        Self::build(Some(counters))
+    }
+
+    fn build(counters: Option<Arc<PipelineCounters>>) -> Self {
         Self {
             inner: Mutex::new(LatestSlotInner {
                 ready: None,
                 spares: Vec::with_capacity(MAX_SPARE_FRAMES),
                 next_seq: 1,
             }),
+            counters,
         }
     }
 
@@ -199,6 +219,13 @@ impl LatestFrameSlot {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.spares.pop()
         };
+        if let Some(ref c) = self.counters {
+            if reused.is_some() {
+                c.pool_reuses.fetch_add(1, Ordering::Relaxed);
+            } else {
+                c.pool_allocations.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         match reused {
             Some(mut buf) => {
                 buf.resize(byte_len, 0);
@@ -219,6 +246,9 @@ impl LatestFrameSlot {
         guard.next_seq += 1;
 
         if let Some(dropped) = guard.ready.take() {
+            if let Some(ref c) = self.counters {
+                c.video_frames_dropped_stale.fetch_add(1, Ordering::Relaxed);
+            }
             if let Ok(unwrapped) = Arc::try_unwrap(dropped.frame) {
                 if guard.spares.len() < MAX_SPARE_FRAMES {
                     guard.spares.push(unwrapped.data);
@@ -238,11 +268,7 @@ impl LatestFrameSlot {
     }
 
     /// Pops the latest frame if its sequence exceeds `last_seq`, returning finished buffers for reuse.
-    pub fn take_if_newer(
-        &self,
-        last_seq: u64,
-        recycle: Option<Vec<u8>>,
-    ) -> Option<DecodedFrame> {
+    pub fn take_if_newer(&self, last_seq: u64, recycle: Option<Vec<u8>>) -> Option<DecodedFrame> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buf) = recycle {
             if guard.spares.len() < MAX_SPARE_FRAMES {
@@ -266,11 +292,20 @@ impl Default for LatestFrameSlot {
 
 struct BridgeCallbackState {
     slot: Arc<LatestFrameSlot>,
+    counters: Arc<PipelineCounters>,
     egui_ctx: egui::Context,
     staging: Option<Vec<u8>>,
     packet_recv_at: Instant,
     hw_type: c_int,
     on_frame_metrics: Box<dyn FnMut(u32, u32, f32, &'static str)>,
+}
+
+impl Drop for BridgeCallbackState {
+    fn drop(&mut self) {
+        if let Some(buf) = self.staging.take() {
+            self.slot.return_spare(buf);
+        }
+    }
 }
 
 extern "C" fn on_alloc_frame(
@@ -281,9 +316,10 @@ extern "C" fn on_alloc_frame(
     byte_len: c_int,
     out_ptr: *mut *mut u8,
 ) -> c_int {
-    if user_ctx.is_null() || width <= 0 || height <= 0 || byte_len <= 0 {
+    if user_ctx.is_null() || out_ptr.is_null() || width <= 0 || height <= 0 || byte_len <= 0 {
         return -1;
     }
+    // SAFETY: `user_ctx` points to live `&mut BridgeCallbackState` for the synchronous call duration.
     let state = unsafe { &mut *(user_ctx as *mut BridgeCallbackState) };
     let need = byte_len as usize;
 
@@ -295,6 +331,7 @@ extern "C" fn on_alloc_frame(
         None => state.slot.take_spare_or_alloc(need),
     };
 
+    // SAFETY: `out_ptr` is non-null and valid for a single pointer write; `buf` remains owned in `state.staging`.
     unsafe {
         *out_ptr = buf.as_mut_ptr();
     }
@@ -311,15 +348,30 @@ extern "C" fn on_commit_frame(
     is_bt709: c_int,
     full_range: c_int,
 ) {
-    if user_ctx.is_null() {
+    if user_ctx.is_null() || width <= 0 || height <= 0 {
         return;
     }
+    // SAFETY: `user_ctx` points to live `&mut BridgeCallbackState` during synchronous `rm_video_decoder_decode`.
     let state = unsafe { &mut *(user_ctx as *mut BridgeCallbackState) };
     let Some(data) = state.staging.take() else {
         return;
     };
     let layout = PixelLayout::from_ffi(pix_fmt);
-    let latency_ms = state.packet_recv_at.elapsed().as_secs_f32() * 1000.0;
+    let latency_us = state
+        .packet_recv_at
+        .elapsed()
+        .as_micros()
+        .min(u64::MAX as u128) as u64;
+    let latency_ms = latency_us as f32 / 1000.0;
+    state
+        .counters
+        .video_frames_decoded
+        .fetch_add(1, Ordering::Relaxed);
+    state
+        .counters
+        .video_last_decode_us
+        .store(latency_us, Ordering::Relaxed);
+
     let backend = match (hw_active != 0, state.hw_type) {
         (true, 7) => "Hardware (D3D11VA)",
         (true, 4) => "Hardware (DXVA2)",
@@ -354,10 +406,11 @@ unsafe impl Send for FfmpegVideoDecoder {}
 impl FfmpegVideoDecoder {
     fn new(is_hevc: bool, prefer_hw: bool) -> AppResult<Self> {
         let mut err_buf = [0 as c_char; 256];
+        // SAFETY: `err_buf` lives for the entire FFI call and matches `err_len`.
         let ptr = unsafe {
             rm_video_decoder_create(
-                if is_hevc { 1 } else { 0 },
-                if prefer_hw { 1 } else { 0 },
+                i32::from(is_hevc),
+                i32::from(prefer_hw),
                 err_buf.as_mut_ptr(),
                 err_buf.len() as c_int,
             )
@@ -369,16 +422,31 @@ impl FfmpegVideoDecoder {
     }
 
     fn hw_type(&self) -> c_int {
+        // SAFETY: `self.ptr` is non-null until `Drop`.
         unsafe { rm_video_decoder_hw_type(self.ptr) }
     }
 
+    fn is_hw(&self) -> bool {
+        // SAFETY: `self.ptr` is non-null until `Drop`.
+        unsafe { rm_video_decoder_is_hw(self.ptr) != 0 }
+    }
+
+    fn flush(&mut self) {
+        // SAFETY: `self.ptr` is non-null and exclusively borrowed via `&mut self`.
+        unsafe { rm_video_decoder_flush(self.ptr) };
+    }
+
     fn decode(&mut self, data: &[u8], state: &mut BridgeCallbackState) -> AppResult<()> {
+        let pkt_len = c_int::try_from(data.len()).map_err(|_| {
+            AppError::DecoderError("Encoded video packet exceeds c_int bounds".into())
+        })?;
         let mut err_buf = [0 as c_char; 256];
+        // SAFETY: `self.ptr` is valid, `data` is readable for `pkt_len` bytes, and `state` outlives the call.
         let rc = unsafe {
             rm_video_decoder_decode(
                 self.ptr,
                 data.as_ptr(),
-                data.len() as c_int,
+                pkt_len,
                 on_alloc_frame,
                 on_commit_frame,
                 state as *mut BridgeCallbackState as *mut c_void,
@@ -397,6 +465,7 @@ impl FfmpegVideoDecoder {
 impl Drop for FfmpegVideoDecoder {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was allocated by `rm_video_decoder_create` and is destroyed once.
             unsafe { rm_video_decoder_destroy(self.ptr) };
             self.ptr = std::ptr::null_mut();
         }
@@ -410,12 +479,15 @@ impl VideoDecoderRunner {
         mut rx: mpsc::Receiver<VideoEvent>,
         slot: Arc<LatestFrameSlot>,
         pool: Arc<PacketPool>,
+        counters: Arc<PipelineCounters>,
         egui_ctx: egui::Context,
         hw_mode: HwDecodeMode,
         mut on_metrics: impl FnMut(u32, u32, f32, f32, &'static str) + Send + 'static,
     ) -> AppResult<()> {
-        let prefer_hw = hw_mode == HwDecodeMode::Automatic;
+        let mut prefer_hw = hw_mode == HwDecodeMode::Automatic;
+        let mut is_hevc = false;
         let mut decoder: Option<FfmpegVideoDecoder> = None;
+        let mut consecutive_decode_errors: u32 = 0;
 
         let mut fps_window_start = Instant::now();
         let mut fps_frames = 0u32;
@@ -423,6 +495,7 @@ impl VideoDecoderRunner {
 
         let mut cb_state = BridgeCallbackState {
             slot,
+            counters: Arc::clone(&counters),
             egui_ctx,
             staging: None,
             packet_recv_at: Instant::now(),
@@ -442,7 +515,7 @@ impl VideoDecoderRunner {
         while let Some(event) = rx.blocking_recv() {
             match event {
                 VideoEvent::Codec(codec_id) => {
-                    let is_hevc = codec_id == CODEC_ID_H265;
+                    is_hevc = codec_id == CODEC_ID_H265;
                     let dec = FfmpegVideoDecoder::new(is_hevc, prefer_hw)?;
                     cb_state.hw_type = dec.hw_type();
                     info!(
@@ -451,23 +524,55 @@ impl VideoDecoderRunner {
                         cb_state.hw_type
                     );
                     decoder = Some(dec);
+                    consecutive_decode_errors = 0;
                 }
                 VideoEvent::SessionChanged(meta) => {
                     info!(
                         "Decoder observed stream session change: {}x{}",
                         meta.width, meta.height
                     );
+                    if let Some(ref mut dec) = decoder {
+                        dec.flush();
+                    }
+                }
+                VideoEvent::FlushDecoder => {
+                    if let Some(ref mut dec) = decoder {
+                        dec.flush();
+                    }
                 }
                 VideoEvent::Packet(pkt) => {
                     if decoder.is_none() {
-                        let dec = FfmpegVideoDecoder::new(false, prefer_hw)?;
+                        let dec = FfmpegVideoDecoder::new(is_hevc, prefer_hw)?;
                         cb_state.hw_type = dec.hw_type();
                         decoder = Some(dec);
                     }
                     cb_state.packet_recv_at = pkt.recv_at;
                     if let Some(ref mut dec) = decoder {
-                        if let Err(err) = dec.decode(&pkt.data, &mut cb_state) {
-                            warn!("Video packet decode warning: {}", err);
+                        match dec.decode(&pkt.data, &mut cb_state) {
+                            Ok(()) => {
+                                consecutive_decode_errors = 0;
+                            }
+                            Err(err) => {
+                                counters
+                                    .video_decoder_errors
+                                    .fetch_add(1, Ordering::Relaxed);
+                                consecutive_decode_errors =
+                                    consecutive_decode_errors.saturating_add(1);
+                                warn!("Video packet decode warning: {}", err);
+
+                                if dec.is_hw()
+                                    && consecutive_decode_errors
+                                        >= HW_MIDSTREAM_ERROR_FALLBACK_THRESHOLD
+                                {
+                                    warn!("Repeated hardware decoder failures; switching cleanly to software decoder");
+                                    prefer_hw = false;
+                                    let sw_dec = FfmpegVideoDecoder::new(is_hevc, false)?;
+                                    cb_state.hw_type = sw_dec.hw_type();
+                                    decoder = Some(sw_dec);
+                                    consecutive_decode_errors = 0;
+                                    counters.video_hw_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                         }
                     }
                     pool.give(pkt.data);
@@ -480,6 +585,7 @@ impl VideoDecoderRunner {
 }
 
 fn c_err_to_string(buf: &[c_char]) -> String {
+    // SAFETY: `buf` is populated by C helpers using `snprintf`, guaranteeing NUL termination.
     unsafe { CStr::from_ptr(buf.as_ptr()) }
         .to_string_lossy()
         .into_owned()

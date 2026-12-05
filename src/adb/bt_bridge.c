@@ -28,9 +28,10 @@ int rm_list_bluetooth_devices(RmBtDevice *out_list, int max_count, int *out_has_
         return 0;
     }
 
-    HMODULE bt = LoadLibraryW(L"BluetoothApis.dll");
+    /* Load Windows system Bluetooth APIs strictly from System32 to prevent DLL hijacking. */
+    HMODULE bt = LoadLibraryExW(L"BluetoothApis.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!bt) {
-        bt = LoadLibraryW(L"bthprops.cpl");
+        bt = LoadLibraryExW(L"bthprops.cpl", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
     if (!bt) {
         return 0;

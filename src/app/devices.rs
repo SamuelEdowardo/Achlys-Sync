@@ -1,6 +1,9 @@
 use super::theme::{action_cursor, card_frame, primary_button, Palette};
 use super::AchlysSyncApp;
-use crate::adb::{AndroidDeviceInfo, ConnectionType, MdnsAdbService, MdnsServiceKind, PreferredTransport};
+use crate::adb::{
+    zeroize_string, AndroidDeviceInfo, ConnectionType, MdnsAdbService, MdnsServiceKind,
+    PreferredTransport,
+};
 use crate::state::session::{SessionPhase, SessionSnapshot};
 use eframe::egui;
 
@@ -94,7 +97,10 @@ impl AchlysSyncApp {
         offline_serial: &str,
     ) {
         card_frame(pal, pal.status_err, 12).show(ui, |ui| {
-            ui.colored_label(pal.status_err, format!("Device {offline_serial} is offline"));
+            ui.colored_label(
+                pal.status_err,
+                format!("Device {offline_serial} is offline"),
+            );
             ui.label(
                 egui::RichText::new("Reconnect the USB cable or re-scan nearby Wi-Fi devices.")
                     .size(12.5)
@@ -306,12 +312,7 @@ impl AchlysSyncApp {
         }
     }
 
-    fn render_wireless_section(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        pal: &Palette,
-    ) {
+    fn render_wireless_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new("Wireless & Bluetooth Links")
@@ -424,8 +425,9 @@ impl AchlysSyncApp {
                     );
                 });
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match svc.kind {
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| match svc.kind {
                         MdnsServiceKind::TlsConnect | MdnsServiceKind::TcpLegacy => {
                             let resp = action_cursor(
                                 ui.add_enabled(!busy, primary_button("Connect", pal)),
@@ -444,16 +446,16 @@ impl AchlysSyncApp {
                                 !busy,
                             );
                             if resp.clicked() {
+                                zeroize_string(&mut self.pair_code);
                                 self.selected_pairing_service = if is_selected {
                                     None
                                 } else {
-                                    self.pair_code.clear();
                                     Some(svc.service_name.clone())
                                 };
                             }
                         }
-                    }
-                });
+                    },
+                );
             });
 
             if svc.kind == MdnsServiceKind::TlsPairing
@@ -463,9 +465,11 @@ impl AchlysSyncApp {
                 ui.separator();
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("Enter 6-Digit Pairing Code shown on your phone (no IP needed)")
-                        .size(12.0)
-                        .color(pal.text_secondary),
+                    egui::RichText::new(
+                        "Enter 6-Digit Pairing Code shown on your phone (no IP needed)",
+                    )
+                    .size(12.0)
+                    .color(pal.text_secondary),
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -598,7 +602,11 @@ fn render_device_specs_grid(
                 ("Resolution", res_label.as_str()),
             ];
             for (label, value) in rows {
-                ui.label(egui::RichText::new(label).size(12.5).color(pal.text_secondary));
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(12.5)
+                        .color(pal.text_secondary),
+                );
                 ui.label(
                     egui::RichText::new(value)
                         .size(12.5)
@@ -608,7 +616,11 @@ fn render_device_specs_grid(
                 ui.end_row();
             }
 
-            ui.label(egui::RichText::new("Status").size(12.5).color(pal.text_secondary));
+            ui.label(
+                egui::RichText::new("Status")
+                    .size(12.5)
+                    .color(pal.text_secondary),
+            );
             ui.label(
                 egui::RichText::new(status_display)
                     .size(12.5)

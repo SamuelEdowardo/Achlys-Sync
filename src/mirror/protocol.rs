@@ -99,6 +99,14 @@ impl ConfigPacketMerger {
             Some(payload)
         }
     }
+
+    pub fn replace_config(&mut self, next_cfg: Vec<u8>) -> Option<Vec<u8>> {
+        self.config.replace(next_cfg)
+    }
+
+    pub fn take_config(&mut self) -> Option<Vec<u8>> {
+        self.config.take()
+    }
 }
 
 pub fn decode_device_name(raw: &[u8; DEVICE_NAME_FIELD_LENGTH]) -> String {

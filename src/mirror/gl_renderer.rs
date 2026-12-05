@@ -1,8 +1,11 @@
 use crate::mirror::decoder::{LatestFrameSlot, PixelLayout, VideoFrameBuffer};
+use crate::state::metrics::PipelineCounters;
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext as _};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use tracing::{error, info};
+use std::time::Instant;
+use tracing::{error, info, warn};
 
 #[rustfmt::skip]
 const QUAD_VERTICES: [f32; 16] = [
@@ -156,7 +159,9 @@ impl GlResources {
             }
         };
 
-        let program = gl.create_program().map_err(|e| format!("create_program: {e}"))?;
+        let program = gl
+            .create_program()
+            .map_err(|e| format!("create_program: {e}"))?;
         gl.attach_shader(program, vs);
         gl.attach_shader(program, fs);
         gl.link_program(program);
@@ -172,7 +177,9 @@ impl GlResources {
         let attr_uv = gl.get_attrib_location(program, "a_uv").unwrap_or(1);
 
         let vao = gl.create_vertex_array().ok();
-        let vbo = gl.create_buffer().map_err(|e| format!("create_buffer: {e}"))?;
+        let vbo = gl
+            .create_buffer()
+            .map_err(|e| format!("create_buffer: {e}"))?;
 
         if let Some(v) = vao {
             gl.bind_vertex_array(Some(v));
@@ -248,9 +255,8 @@ impl GlResources {
         let w = frame.width;
         let h = frame.height;
         let (cw, ch) = frame.chroma_dims();
-        let realloc = self.alloc_w != w
-            || self.alloc_h != h
-            || self.alloc_layout != Some(frame.layout);
+        let realloc =
+            self.alloc_w != w || self.alloc_h != h || self.alloc_layout != Some(frame.layout);
 
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
 
@@ -417,15 +423,26 @@ struct GlState {
     has_frame: bool,
     resources: Option<GlResources>,
     init_failed: bool,
+    last_present_at: Option<Instant>,
+    consecutive_gl_errors: u32,
 }
 
 #[derive(Clone)]
 pub struct GlYuvVideoView {
     state: Arc<Mutex<GlState>>,
+    counters: Option<Arc<PipelineCounters>>,
 }
 
 impl GlYuvVideoView {
     pub fn new() -> Self {
+        Self::build(None)
+    }
+
+    pub fn with_counters(counters: Arc<PipelineCounters>) -> Self {
+        Self::build(Some(counters))
+    }
+
+    fn build(counters: Option<Arc<PipelineCounters>>) -> Self {
         Self {
             state: Arc::new(Mutex::new(GlState {
                 pending_frame: None,
@@ -433,7 +450,10 @@ impl GlYuvVideoView {
                 has_frame: false,
                 resources: None,
                 init_failed: false,
+                last_present_at: None,
+                consecutive_gl_errors: 0,
             })),
+            counters,
         }
     }
 
@@ -453,6 +473,9 @@ impl GlYuvVideoView {
             (old_p, old_r)
         };
         if let Some(prev) = old_pending {
+            if let Some(ref c) = self.counters {
+                c.video_frames_dropped_stale.fetch_add(1, Ordering::Relaxed);
+            }
             return_buffer_to_slot(prev, slot);
         }
         if let Some(prev) = old_retired {
@@ -475,10 +498,17 @@ impl GlYuvVideoView {
         guard.pending_frame = None;
         guard.retired_frame = None;
         guard.has_frame = false;
+        guard.last_present_at = None;
+        guard.consecutive_gl_errors = 0;
     }
 
-    pub fn paint_callback(&self, rect: egui::Rect, slot: Arc<LatestFrameSlot>) -> egui::PaintCallback {
+    pub fn paint_callback(
+        &self,
+        rect: egui::Rect,
+        slot: Arc<LatestFrameSlot>,
+    ) -> egui::PaintCallback {
         let state = Arc::clone(&self.state);
+        let counters = self.counters.clone();
         egui::PaintCallback {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
@@ -502,15 +532,53 @@ impl GlYuvVideoView {
 
                     let pending = guard.pending_frame.take();
                     let has_frame = guard.has_frame;
+                    let mut frame_uploaded = false;
                     if let Some(ref mut res) = guard.resources {
                         if let Some(ref frame) = pending {
+                            // SAFETY: Called synchronously on the active `egui_glow` GL render context.
                             unsafe { res.upload_frame(gl, frame) };
                             released = pending;
+                            frame_uploaded = true;
                         }
                         if has_frame {
+                            // SAFETY: `res` owns live GL shader/textures created in this context.
                             unsafe { res.draw(gl) };
                         }
                     }
+
+                    // Recover cleanly from GPU device/driver reset if repeated GL errors occur.
+                    if unsafe { gl.get_error() } != glow::NO_ERROR {
+                        guard.consecutive_gl_errors += 1;
+                        if guard.consecutive_gl_errors >= 3 {
+                            warn!("OpenGL error detected during video render; recreating shader resources");
+                            if let Some(old_res) = guard.resources.take() {
+                                unsafe { old_res.destroy(gl) };
+                            }
+                            guard.consecutive_gl_errors = 0;
+                            if let Some(ref c) = counters {
+                                c.video_gl_resets.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    } else {
+                        guard.consecutive_gl_errors = 0;
+                        if frame_uploaded {
+                            let now = Instant::now();
+                            if let Some(prev) = guard.last_present_at {
+                                let interval_us =
+                                    now.duration_since(prev).as_micros().min(u64::MAX as u128)
+                                        as u64;
+                                if let Some(ref c) = counters {
+                                    c.video_last_present_interval_us
+                                        .store(interval_us, Ordering::Relaxed);
+                                }
+                            }
+                            guard.last_present_at = Some(now);
+                            if let Some(ref c) = counters {
+                                c.video_frames_rendered.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+
                     if let Some(ref rel) = released {
                         if Arc::strong_count(rel) > 1 {
                             guard.retired_frame = Some(Arc::clone(rel));
@@ -608,13 +676,20 @@ struct PlaneUpload<'a> {
 }
 
 unsafe fn upload_plane_2d(gl: &glow::Context, plane: PlaneUpload<'_>) {
-    let bytes_per_texel =
-        if plane.format == glow::RG || plane.format == glow::LUMINANCE_ALPHA {
-            2
-        } else {
-            1
-        };
-    let expected = plane.width as usize * plane.height as usize * bytes_per_texel;
+    if plane.width <= 0 || plane.height <= 0 {
+        return;
+    }
+    let bytes_per_texel = if plane.format == glow::RG || plane.format == glow::LUMINANCE_ALPHA {
+        2usize
+    } else {
+        1usize
+    };
+    let Some(expected) = (plane.width as usize)
+        .checked_mul(plane.height as usize)
+        .and_then(|px| px.checked_mul(bytes_per_texel))
+    else {
+        return;
+    };
     if plane.bytes.len() < expected {
         return;
     }

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/buffer.h>
@@ -99,53 +100,102 @@ static int file_exists_w(const wchar_t *path) {
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-static HMODULE load_dll_from_dir(const wchar_t *dir, const wchar_t *dll_name) {
-    wchar_t full[MAX_PATH * 2];
-    if (dir && dir[0] != L'\0') {
-        _snwprintf(full, sizeof(full) / sizeof(full[0]) - 1, L"%s\\%s", dir, dll_name);
-        full[sizeof(full) / sizeof(full[0]) - 1] = L'\0';
-        if (file_exists_w(full)) {
-            return LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-        }
+static HMODULE load_dll_trusted_dir(const wchar_t *dir, const wchar_t *dll_name) {
+    if (!dir || dir[0] == L'\0' || !dll_name || dll_name[0] == L'\0') {
+        return NULL;
     }
-    return LoadLibraryW(dll_name);
+    wchar_t full[MAX_PATH * 2];
+    int n = _snwprintf(full, sizeof(full) / sizeof(full[0]) - 1, L"%s\\%s", dir, dll_name);
+    full[sizeof(full) / sizeof(full[0]) - 1] = L'\0';
+    if (n <= 0 || !file_exists_w(full)) {
+        return NULL;
+    }
+
+    /* Search strictly inside the FFmpeg bundle directory and System32 to block CWD hijacking. */
+    HMODULE mod = LoadLibraryExW(
+        full, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!mod && GetLastError() == ERROR_INVALID_PARAMETER) {
+        mod = LoadLibraryExW(full, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    }
+    return mod;
+}
+
+static void cleanup_ffmpeg_modules(void) {
+    if (g_ff.avcodec) {
+        FreeLibrary(g_ff.avcodec);
+        g_ff.avcodec = NULL;
+    }
+    if (g_ff.swscale) {
+        FreeLibrary(g_ff.swscale);
+        g_ff.swscale = NULL;
+    }
+    if (g_ff.swresample) {
+        FreeLibrary(g_ff.swresample);
+        g_ff.swresample = NULL;
+    }
+    if (g_ff.avutil) {
+        FreeLibrary(g_ff.avutil);
+        g_ff.avutil = NULL;
+    }
 }
 
 static int find_ffmpeg_dir(wchar_t *out_dir, size_t cap) {
+    if (!out_dir || cap < 32) {
+        return 0;
+    }
+    out_dir[0] = L'\0';
+
     wchar_t exe_path[MAX_PATH * 2];
     DWORD n = GetModuleFileNameW(NULL, exe_path, (DWORD)(sizeof(exe_path) / sizeof(exe_path[0])));
-    if (n > 0 && n < sizeof(exe_path) / sizeof(exe_path[0])) {
-        wchar_t cur[MAX_PATH * 2];
-        wcsncpy(cur, exe_path, sizeof(cur) / sizeof(cur[0]) - 1);
-        cur[sizeof(cur) / sizeof(cur[0]) - 1] = L'\0';
-        /* Walk up from executable directory to support dist/, target/release/, and deep test paths. */
-        for (int depth = 0; depth < 12; ++depth) {
+    if (n == 0 || n >= sizeof(exe_path) / sizeof(exe_path[0])) {
+        return 0;
+    }
+
+    wchar_t cur[MAX_PATH * 2];
+    wcsncpy(cur, exe_path, sizeof(cur) / sizeof(cur[0]) - 1);
+    cur[sizeof(cur) / sizeof(cur[0]) - 1] = L'\0';
+
+    wchar_t *exe_slash = wcsrchr(cur, L'\\');
+    if (!exe_slash) {
+        return 0;
+    }
+    *exe_slash = L'\0';
+
+    /* 1. Production / portable layout: <exe_dir>\resources\ffmpeg\avcodec-63.dll */
+    wchar_t direct_probe[MAX_PATH * 2];
+    _snwprintf(direct_probe, sizeof(direct_probe) / sizeof(direct_probe[0]) - 1,
+               L"%s\\resources\\ffmpeg\\avcodec-63.dll", cur);
+    direct_probe[sizeof(direct_probe) / sizeof(direct_probe[0]) - 1] = L'\0';
+    if (file_exists_w(direct_probe)) {
+        _snwprintf(out_dir, cap - 1, L"%s\\resources\\ffmpeg", cur);
+        out_dir[cap - 1] = L'\0';
+        return 1;
+    }
+
+    /* 2. Development / cargo test layout only: exe resides under \target\, ancestor has Cargo.toml. */
+    if (wcsstr(exe_path, L"\\target\\") != NULL) {
+        for (int depth = 0; depth < 8; ++depth) {
+            wchar_t cargo_probe[MAX_PATH * 2];
+            wchar_t ff_probe[MAX_PATH * 2];
+            _snwprintf(cargo_probe, sizeof(cargo_probe) / sizeof(cargo_probe[0]) - 1,
+                       L"%s\\Cargo.toml", cur);
+            cargo_probe[sizeof(cargo_probe) / sizeof(cargo_probe[0]) - 1] = L'\0';
+            _snwprintf(ff_probe, sizeof(ff_probe) / sizeof(ff_probe[0]) - 1,
+                       L"%s\\resources\\ffmpeg\\avcodec-63.dll", cur);
+            ff_probe[sizeof(ff_probe) / sizeof(ff_probe[0]) - 1] = L'\0';
+            if (file_exists_w(cargo_probe) && file_exists_w(ff_probe)) {
+                _snwprintf(out_dir, cap - 1, L"%s\\resources\\ffmpeg", cur);
+                out_dir[cap - 1] = L'\0';
+                return 1;
+            }
             wchar_t *slash = wcsrchr(cur, L'\\');
             if (!slash) {
                 break;
             }
             *slash = L'\0';
-            wchar_t candidate[MAX_PATH * 2];
-            _snwprintf(candidate, sizeof(candidate) / sizeof(candidate[0]) - 1,
-                       L"%s\\resources\\ffmpeg\\avcodec-63.dll", cur);
-            candidate[sizeof(candidate) / sizeof(candidate[0]) - 1] = L'\0';
-            if (file_exists_w(candidate)) {
-                _snwprintf(out_dir, cap - 1, L"%s\\resources\\ffmpeg", cur);
-                out_dir[cap - 1] = L'\0';
-                return 1;
-            }
         }
     }
-    if (file_exists_w(L"resources\\ffmpeg\\avcodec-63.dll")) {
-        DWORD full_len = GetFullPathNameW(L"resources\\ffmpeg", (DWORD)cap, out_dir, NULL);
-        if (full_len > 0 && full_len < (DWORD)cap) {
-            return 1;
-        }
-        wcsncpy(out_dir, L"resources\\ffmpeg", cap - 1);
-        out_dir[cap - 1] = L'\0';
-        return 1;
-    }
-    out_dir[0] = L'\0';
+
     return 0;
 }
 
@@ -155,7 +205,8 @@ static int find_ffmpeg_dir(wchar_t *out_dir, size_t cap) {
         if (!sym) { \
             snprintf(g_ff.init_error, sizeof(g_ff.init_error), \
                      "Missing FFmpeg symbol: %s", #name); \
-            return FALSE; \
+            cleanup_ffmpeg_modules(); \
+            return TRUE; \
         } \
         memcpy(&g_ff.name, &sym, sizeof(sym)); \
     } while (0)
@@ -166,30 +217,28 @@ static BOOL CALLBACK init_ffmpeg_once(PINIT_ONCE once, PVOID param, PVOID *ctx) 
     (void)ctx;
 
     wchar_t ff_dir[MAX_PATH * 2] = {0};
-    int has_dir = find_ffmpeg_dir(ff_dir, sizeof(ff_dir) / sizeof(ff_dir[0]));
-    if (has_dir) {
-        SetDllDirectoryW(ff_dir);
-    }
-
-    g_ff.avutil = load_dll_from_dir(has_dir ? ff_dir : NULL, L"avutil-61.dll");
-    if (!g_ff.avutil) {
+    if (!find_ffmpeg_dir(ff_dir, sizeof(ff_dir) / sizeof(ff_dir[0]))) {
         snprintf(g_ff.init_error, sizeof(g_ff.init_error),
-                 "Failed to load avutil-61.dll (resources/ffmpeg/avutil-61.dll missing or incompatible)");
-        if (has_dir) SetDllDirectoryW(NULL);
+                 "Bundled FFmpeg directory not found beside application executable (resources/ffmpeg)");
         return TRUE;
     }
 
-    g_ff.swresample = load_dll_from_dir(has_dir ? ff_dir : NULL, L"swresample-7.dll");
-    g_ff.swscale = load_dll_from_dir(has_dir ? ff_dir : NULL, L"swscale-10.dll");
-    g_ff.avcodec = load_dll_from_dir(has_dir ? ff_dir : NULL, L"avcodec-63.dll");
-
-    if (has_dir) {
-        SetDllDirectoryW(NULL);
+    g_ff.avutil = load_dll_trusted_dir(ff_dir, L"avutil-61.dll");
+    if (!g_ff.avutil) {
+        snprintf(g_ff.init_error, sizeof(g_ff.init_error),
+                 "Failed to load trusted resources/ffmpeg/avutil-61.dll");
+        cleanup_ffmpeg_modules();
+        return TRUE;
     }
+
+    g_ff.swresample = load_dll_trusted_dir(ff_dir, L"swresample-7.dll");
+    g_ff.swscale = load_dll_trusted_dir(ff_dir, L"swscale-10.dll");
+    g_ff.avcodec = load_dll_trusted_dir(ff_dir, L"avcodec-63.dll");
 
     if (!g_ff.swresample || !g_ff.swscale || !g_ff.avcodec) {
         snprintf(g_ff.init_error, sizeof(g_ff.init_error),
-                 "Failed to load FFmpeg runtime DLLs from resources/ffmpeg (avcodec-63/swscale-10/swresample-7)");
+                 "Failed to load FFmpeg runtime DLLs from trusted resources/ffmpeg directory");
+        cleanup_ffmpeg_modules();
         return TRUE;
     }
 
@@ -256,22 +305,73 @@ typedef struct RmVideoDecoder {
 #define RM_PIX_NV12 1
 #define RM_PIX_I420 2
 
+#define RM_MAX_FRAME_DIM 8192
+#define RM_MAX_FRAME_BYTES (128u * 1024u * 1024u)
+#define RM_MAX_MEDIA_BYTES (32 * 1024 * 1024)
+
 typedef int (*RmVideoFrameAllocCb)(void *user_ctx, int width, int height, int pix_fmt,
                                    int byte_len, uint8_t **out_ptr);
 typedef void (*RmVideoFrameCommitCb)(void *user_ctx, int width, int height, int pix_fmt,
                                      int hw_active, int is_bt709, int full_range);
 
-static void copy_plane_tight(uint8_t *dst, const uint8_t *src, int src_stride, int row_bytes,
-                             int rows) {
-    if (src_stride == row_bytes) {
-        memcpy(dst, src, (size_t)row_bytes * (size_t)rows);
-    } else {
-        for (int y = 0; y < rows; y++) {
-            memcpy(dst + (size_t)y * (size_t)row_bytes,
-                   src + (ptrdiff_t)y * (ptrdiff_t)src_stride,
-                   (size_t)row_bytes);
-        }
+static int copy_plane_tight(uint8_t *dst, const uint8_t *src, int src_stride, int row_bytes,
+                            int rows) {
+    if (!dst || !src || row_bytes <= 0 || rows <= 0) {
+        return 0;
     }
+    if (src_stride >= 0) {
+        if (src_stride < row_bytes) {
+            return 0;
+        }
+        if (src_stride == row_bytes) {
+            size_t bytes = (size_t)row_bytes * (size_t)rows;
+            memcpy(dst, src, bytes);
+        } else {
+            for (int y = 0; y < rows; y++) {
+                memcpy(dst + (size_t)y * (size_t)row_bytes,
+                       src + (size_t)y * (size_t)src_stride,
+                       (size_t)row_bytes);
+            }
+        }
+        return 1;
+    }
+
+    int64_t abs_stride = -(int64_t)src_stride;
+    if (abs_stride < (int64_t)row_bytes) {
+        return 0;
+    }
+    for (int y = 0; y < rows; y++) {
+        memcpy(dst + (size_t)y * (size_t)row_bytes,
+               src - (ptrdiff_t)y * (ptrdiff_t)abs_stride,
+               (size_t)row_bytes);
+    }
+    return 1;
+}
+
+static int compute_yuv_layout_sizes(int w, int h, int is_nv12,
+                                    size_t *out_y_bytes, int *out_cw, int *out_ch,
+                                    int *out_uv_w, int *out_total_bytes) {
+    if (w <= 0 || h <= 0 || w > RM_MAX_FRAME_DIM || h > RM_MAX_FRAME_DIM) {
+        return 0;
+    }
+    size_t cw = ((size_t)w + 1u) / 2u;
+    size_t ch = ((size_t)h + 1u) / 2u;
+    size_t uv_w = is_nv12 ? (cw * 2u) : cw;
+    size_t y_bytes = (size_t)w * (size_t)h;
+    size_t chroma_bytes = is_nv12 ? (uv_w * ch) : (cw * ch * 2u);
+    if (y_bytes > RM_MAX_FRAME_BYTES || chroma_bytes > RM_MAX_FRAME_BYTES - y_bytes) {
+        return 0;
+    }
+    size_t total = y_bytes + chroma_bytes;
+    if (total == 0 || total > (size_t)INT_MAX) {
+        return 0;
+    }
+    *out_y_bytes = y_bytes;
+    *out_cw = (int)cw;
+    *out_ch = (int)ch;
+    *out_uv_w = (int)uv_w;
+    *out_total_bytes = (int)total;
+    return 1;
 }
 
 static int codec_supports_hw_type(const AVCodec *codec, enum AVHWDeviceType hw_type) {
@@ -401,10 +501,21 @@ int rm_video_decoder_hw_type(const RmVideoDecoder *dec) {
     return dec->hw_type;
 }
 
+int rm_video_decoder_is_hw(const RmVideoDecoder *dec) {
+    if (!dec) return 0;
+    return dec->hw_active ? 1 : 0;
+}
+
+void rm_video_decoder_flush(RmVideoDecoder *dec) {
+    if (dec && dec->ctx && g_ff.avcodec_flush_buffers) {
+        g_ff.avcodec_flush_buffers(dec->ctx);
+    }
+}
+
 int rm_video_decoder_decode(RmVideoDecoder *dec, const uint8_t *data, int len,
                             RmVideoFrameAllocCb alloc_cb, RmVideoFrameCommitCb commit_cb,
                             void *user_ctx, char *err_buf, int err_len) {
-    if (!dec || !data || len <= 0 || !alloc_cb || !commit_cb) {
+    if (!dec || !data || len <= 0 || len > RM_MAX_MEDIA_BYTES || !alloc_cb || !commit_cb) {
         write_err(err_buf, err_len, "Invalid video decoder arguments");
         return -1;
     }
@@ -466,57 +577,67 @@ int rm_video_decoder_decode(RmVideoDecoder *dec, const uint8_t *data, int len,
             int is_bt709 = (src->colorspace == AVCOL_SPC_BT709) ? 1 : 0;
             int full_range = (src->color_range == AVCOL_RANGE_JPEG ||
                               src->format == AV_PIX_FMT_YUVJ420P) ? 1 : 0;
-            int cw = (w + 1) / 2;
-            int ch = (h + 1) / 2;
-            int uv_w = cw * 2;
-            int y_bytes = w * h;
 
             if (src->format == AV_PIX_FMT_NV12 && src->data[0] && src->data[1]) {
-                int total = y_bytes + uv_w * ch;
-                uint8_t *dst_ptr = NULL;
-                if (alloc_cb(user_ctx, w, h, RM_PIX_NV12, total, &dst_ptr) == 0 && dst_ptr) {
-                    copy_plane_tight(dst_ptr, src->data[0], src->linesize[0], w, h);
-                    copy_plane_tight(dst_ptr + y_bytes, src->data[1], src->linesize[1], uv_w, ch);
-                    commit_cb(user_ctx, w, h, RM_PIX_NV12, dec->hw_active, is_bt709, full_range);
-                    decoded_count++;
+                size_t y_bytes = 0;
+                int cw = 0, ch = 0, uv_w = 0, total = 0;
+                if (compute_yuv_layout_sizes(w, h, 1, &y_bytes, &cw, &ch, &uv_w, &total)) {
+                    uint8_t *dst_ptr = NULL;
+                    if (alloc_cb(user_ctx, w, h, RM_PIX_NV12, total, &dst_ptr) == 0 && dst_ptr) {
+                        if (copy_plane_tight(dst_ptr, src->data[0], src->linesize[0], w, h) &&
+                            copy_plane_tight(dst_ptr + y_bytes, src->data[1], src->linesize[1], uv_w, ch)) {
+                            commit_cb(user_ctx, w, h, RM_PIX_NV12, dec->hw_active, is_bt709, full_range);
+                            decoded_count++;
+                        }
+                    }
                 }
             } else if ((src->format == AV_PIX_FMT_YUV420P ||
                         src->format == AV_PIX_FMT_YUVJ420P) &&
                        src->data[0] && src->data[1] && src->data[2]) {
-                int uv_plane = cw * ch;
-                int total = y_bytes + uv_plane * 2;
-                uint8_t *dst_ptr = NULL;
-                if (alloc_cb(user_ctx, w, h, RM_PIX_I420, total, &dst_ptr) == 0 && dst_ptr) {
-                    copy_plane_tight(dst_ptr, src->data[0], src->linesize[0], w, h);
-                    copy_plane_tight(dst_ptr + y_bytes, src->data[1], src->linesize[1], cw, ch);
-                    copy_plane_tight(dst_ptr + y_bytes + uv_plane, src->data[2], src->linesize[2], cw, ch);
-                    commit_cb(user_ctx, w, h, RM_PIX_I420, dec->hw_active, is_bt709, full_range);
-                    decoded_count++;
+                size_t y_bytes = 0;
+                int cw = 0, ch = 0, uv_w = 0, total = 0;
+                if (compute_yuv_layout_sizes(w, h, 0, &y_bytes, &cw, &ch, &uv_w, &total)) {
+                    size_t uv_plane = (size_t)cw * (size_t)ch;
+                    uint8_t *dst_ptr = NULL;
+                    if (alloc_cb(user_ctx, w, h, RM_PIX_I420, total, &dst_ptr) == 0 && dst_ptr) {
+                        if (copy_plane_tight(dst_ptr, src->data[0], src->linesize[0], w, h) &&
+                            copy_plane_tight(dst_ptr + y_bytes, src->data[1], src->linesize[1], cw, ch) &&
+                            copy_plane_tight(dst_ptr + y_bytes + uv_plane, src->data[2], src->linesize[2], cw, ch)) {
+                            commit_cb(user_ctx, w, h, RM_PIX_I420, dec->hw_active, is_bt709, full_range);
+                            decoded_count++;
+                        }
+                    }
                 }
             } else {
-                dec->sws = g_ff.sws_getCachedContext(
-                    dec->sws,
-                    w, h, (enum AVPixelFormat)src->format,
-                    w, h, AV_PIX_FMT_NV12,
-                    SWS_FAST_BILINEAR, NULL, NULL, NULL);
-                if (!dec->sws) {
-                    write_err(err_buf, err_len, "Failed to create swscale NV12 context");
-                    g_ff.av_frame_unref(dec->hw_frame);
-                    g_ff.av_frame_unref(dec->sw_frame);
-                    return -1;
-                }
+                size_t y_bytes = 0;
+                int cw = 0, ch = 0, uv_w = 0, total = 0;
+                if (compute_yuv_layout_sizes(w, h, 1, &y_bytes, &cw, &ch, &uv_w, &total)) {
+                    dec->sws = g_ff.sws_getCachedContext(
+                        dec->sws,
+                        w, h, (enum AVPixelFormat)src->format,
+                        w, h, AV_PIX_FMT_NV12,
+                        SWS_FAST_BILINEAR, NULL, NULL, NULL);
+                    if (!dec->sws) {
+                        write_err(err_buf, err_len, "Failed to create swscale NV12 context");
+                        g_ff.av_frame_unref(dec->hw_frame);
+                        g_ff.av_frame_unref(dec->sw_frame);
+                        return -1;
+                    }
 
-                int total = y_bytes + uv_w * ch;
-                uint8_t *dst_ptr = NULL;
-                if (alloc_cb(user_ctx, w, h, RM_PIX_NV12, total, &dst_ptr) == 0 && dst_ptr) {
-                    uint8_t *dst_slices[2] = { dst_ptr, dst_ptr + y_bytes };
-                    int dst_strides[2] = { w, uv_w };
-                    g_ff.sws_scale(dec->sws,
-                                   (const uint8_t *const *)src->data, src->linesize,
-                                   0, h,
-                                   dst_slices, dst_strides);
-                    commit_cb(user_ctx, w, h, RM_PIX_NV12, dec->hw_active, is_bt709, full_range);
-                    decoded_count++;
+                    uint8_t *dst_ptr = NULL;
+                    if (alloc_cb(user_ctx, w, h, RM_PIX_NV12, total, &dst_ptr) == 0 && dst_ptr) {
+                        uint8_t *dst_slices[2] = { dst_ptr, dst_ptr + y_bytes };
+                        int dst_strides[2] = { w, uv_w };
+                        int scaled_h = g_ff.sws_scale(
+                            dec->sws,
+                            (const uint8_t *const *)src->data, src->linesize,
+                            0, h,
+                            dst_slices, dst_strides);
+                        if (scaled_h > 0) {
+                            commit_cb(user_ctx, w, h, RM_PIX_NV12, dec->hw_active, is_bt709, full_range);
+                            decoded_count++;
+                        }
+                    }
                 }
             }
         }
@@ -617,7 +738,7 @@ RmAudioDecoder *rm_audio_decoder_create(int target_sample_rate, char *err_buf, i
 int rm_audio_decoder_decode(RmAudioDecoder *dec, const uint8_t *data, int len,
                             float *out_samples, int max_frames,
                             char *err_buf, int err_len) {
-    if (!dec || !data || len <= 0 || !out_samples || max_frames <= 0) {
+    if (!dec || !data || len <= 0 || len > RM_MAX_MEDIA_BYTES || !out_samples || max_frames <= 0) {
         return 0;
     }
 

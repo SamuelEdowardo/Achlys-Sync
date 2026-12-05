@@ -6,7 +6,7 @@ mod viewer;
 
 use self::theme::{apply_theme_visuals, Palette};
 use crate::adb::{
-    read_windows_clipboard_utf8, validate_pairing_code, AdbClient, ConnectionType,
+    read_windows_clipboard_utf8, validate_pairing_code, zeroize_string, AdbClient, ConnectionType,
     DiscoverySnapshot, HybridProvisionReport, MdnsAdbService,
 };
 use crate::audio::list_output_devices;
@@ -14,12 +14,13 @@ use crate::input::InputController;
 use crate::mirror::decoder::verify_ffmpeg_runtime;
 use crate::mirror::gl_renderer::GlYuvVideoView;
 use crate::mirror::server::locate_scrcpy_server;
+use crate::state::metrics::{export_benchmark_snapshot, BenchmarkSnapshot};
 use crate::state::session::{SessionManager, SessionPhase, SessionSnapshot};
 use crate::state::{BitrateMode, ConnectionPreference, MirrorSettings, ThemeMode};
 use eframe::egui;
 use std::future::Future;
 use std::sync::mpsc as std_mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
 use tracing::{error, info, warn};
 
@@ -97,6 +98,8 @@ pub struct AchlysSyncApp {
     applied_always_on_top: Option<bool>,
     applied_fullscreen: bool,
     pending_send_to_back_ticks: u8,
+    show_perf_metrics: bool,
+    benchmark_feedback: Option<(bool, String)>,
 }
 
 impl AchlysSyncApp {
@@ -136,6 +139,7 @@ impl AchlysSyncApp {
             .clone()
             .unwrap_or_else(|| AdbClient::with_path("adb".into()));
         let session = SessionManager::new(runtime.clone(), session_adb, &settings);
+        let counters = session.counters();
 
         let logo_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], BRAND_LOGO_RGBA_64);
         let brand_logo = Some(cc.egui_ctx.load_texture(
@@ -171,7 +175,7 @@ impl AchlysSyncApp {
             remembered_wifi_endpoint: None,
             wifi_busy: None,
             wifi_feedback: None,
-            yuv_video_view: GlYuvVideoView::new(),
+            yuv_video_view: GlYuvVideoView::with_counters(counters),
             last_frame_seq: 0,
             audio_output_devices: list_output_devices(),
             input_controller: None,
@@ -186,6 +190,8 @@ impl AchlysSyncApp {
             applied_always_on_top: None,
             applied_fullscreen: false,
             pending_send_to_back_ticks: 0,
+            show_perf_metrics: false,
+            benchmark_feedback: None,
         };
 
         app.apply_theme(&cc.egui_ctx);
@@ -540,7 +546,7 @@ impl AchlysSyncApp {
     }
 
     fn trigger_pair_mdns(&mut self, service: MdnsAdbService, ctx: egui::Context) {
-        let code = match validate_pairing_code(&self.pair_code) {
+        let mut code = match validate_pairing_code(&self.pair_code) {
             Ok(c) => c,
             Err(e) => {
                 self.wifi_feedback = Some((false, e.to_string()));
@@ -548,15 +554,13 @@ impl AchlysSyncApp {
             }
         };
 
-        // Clear sensitive pairing code from memory immediately.
-        self.pair_code.clear();
+        // Overwrite and clear sensitive pairing code from memory immediately.
+        zeroize_string(&mut self.pair_code);
         let label = format!("Pairing wirelessly with {}...", service.friendly_name());
         self.spawn_adb_link_task(ctx, label, move |adb| async move {
-            BgEvent::WifiPaired(
-                adb.pair_mdns_service(&service, &code)
-                    .await
-                    .map_err(|e| e.to_string()),
-            )
+            let res = adb.pair_mdns_service(&service, &code).await;
+            zeroize_string(&mut code);
+            BgEvent::WifiPaired(res.map_err(|e| e.to_string()))
         });
     }
 
@@ -575,9 +579,13 @@ impl AchlysSyncApp {
             self.session.stop_session_sync();
             self.sync_input_controller();
         }
-        self.spawn_adb_link_task(ctx, "Disconnecting wireless link...".into(), move |adb| async move {
-            BgEvent::WifiDisconnected(adb.disconnect(&serial).await.map_err(|e| e.to_string()))
-        });
+        self.spawn_adb_link_task(
+            ctx,
+            "Disconnecting wireless link...".into(),
+            move |adb| async move {
+                BgEvent::WifiDisconnected(adb.disconnect(&serial).await.map_err(|e| e.to_string()))
+            },
+        );
     }
 
     fn start_mirroring_active_device(&mut self, ctx: &egui::Context) {
@@ -615,6 +623,7 @@ impl AchlysSyncApp {
 
     fn stop_mirroring(&mut self) {
         self.session.stop_session_sync();
+        zeroize_string(&mut self.pair_code);
         self.input_controller = None;
         self.last_frame_seq = 0;
         self.yuv_video_view.clear();
@@ -624,6 +633,38 @@ impl AchlysSyncApp {
         self.privacy_shield = false;
         self.input_locked = false;
         self.phone_screen_off = false;
+        self.benchmark_feedback = None;
+    }
+
+    pub(super) fn export_current_benchmark(&mut self, session_snap: &SessionSnapshot) {
+        let captured_unix_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let resolution = if session_snap.metrics.video_width > 0 {
+            format!(
+                "{}x{}",
+                session_snap.metrics.video_width, session_snap.metrics.video_height
+            )
+        } else {
+            self.settings.resolution.label().to_string()
+        };
+        let snap = BenchmarkSnapshot {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            captured_unix_s,
+            transport_mode: session_snap.metrics.transport_type.label().to_string(),
+            multi_link_active: session_snap.metrics.multi_link_active,
+            video_codec: session_snap.metrics.video_codec_label.clone(),
+            decoder_backend: session_snap.metrics.decoder_backend.clone(),
+            resolution,
+            target_fps: self.settings.fps,
+            totals: session_snap.metrics.totals.clone(),
+            rates: session_snap.metrics.rates.clone(),
+        };
+        self.benchmark_feedback = Some(match export_benchmark_snapshot(&snap) {
+            Ok(path) => (true, format!("Saved snapshot: {}", path.display())),
+            Err(err) => (false, format!("Snapshot save failed: {err}")),
+        });
     }
 
     fn sync_input_controller(&mut self) {
@@ -660,7 +701,9 @@ impl AchlysSyncApp {
             match cur_type {
                 ConnectionType::Usb => g.wifi_serial.clone().or_else(|| g.bt_pan_serial.clone()),
                 ConnectionType::Wifi => g.usb_serial.clone().or_else(|| g.bt_pan_serial.clone()),
-                ConnectionType::BluetoothPan => g.usb_serial.clone().or_else(|| g.wifi_serial.clone()),
+                ConnectionType::BluetoothPan => {
+                    g.usb_serial.clone().or_else(|| g.wifi_serial.clone())
+                }
             }
         });
         let offload = matching_group.and_then(|g| {
@@ -726,7 +769,8 @@ impl AchlysSyncApp {
                                 }
                             }
                             if self.session.is_busy() {
-                                self.session.update_offload_serial(report.wifi_target.clone());
+                                self.session
+                                    .update_offload_serial(report.wifi_target.clone());
                             }
                             let msg = report.summary_message();
                             info!("Link provisioning result: {}", msg);
@@ -815,7 +859,10 @@ impl eframe::App for AchlysSyncApp {
             if self.input_controller.is_none() {
                 self.sync_input_controller();
             }
-        } else if matches!(session_snap.phase, SessionPhase::Idle | SessionPhase::Error(_)) {
+        } else if matches!(
+            session_snap.phase,
+            SessionPhase::Idle | SessionPhase::Error(_)
+        ) {
             if self.input_controller.is_some() {
                 self.input_controller = None;
             }
@@ -928,13 +975,7 @@ impl eframe::App for AchlysSyncApp {
                             .inner_margin(egui::Margin::same(0)),
                     )
                     .show(ui, |ui| {
-                        self.render_mirror_viewer(
-                            ui,
-                            &ctx,
-                            &pal,
-                            &session_snap,
-                            show_clean_stage,
-                        );
+                        self.render_mirror_viewer(ui, &ctx, &pal, &session_snap, show_clean_stage);
                     });
             }
         }
@@ -942,6 +983,7 @@ impl eframe::App for AchlysSyncApp {
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         info!("Achlys Sync closing; stopping active session and cleaning up resources");
+        zeroize_string(&mut self.pair_code);
         self.stop_mirroring();
         self.yuv_video_view.destroy_gl(gl);
         if self.settings.stop_adb_on_exit {

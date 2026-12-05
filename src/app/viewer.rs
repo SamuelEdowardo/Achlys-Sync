@@ -48,7 +48,14 @@ impl AchlysSyncApp {
                         };
 
                         if self.privacy_shield {
-                            self.render_privacy_shield_overlay(ui, ctx, pal, show_clean_stage, aw, ah);
+                            self.render_privacy_shield_overlay(
+                                ui,
+                                ctx,
+                                pal,
+                                show_clean_stage,
+                                aw,
+                                ah,
+                            );
                         } else if self.yuv_video_view.has_frame() && aw > 0 && ah > 0 {
                             let content = compute_content_rect(avail, aw, ah);
                             let content_egui = content.to_egui_rect();
@@ -89,7 +96,11 @@ impl AchlysSyncApp {
                     ui.vertical_centered(|ui| {
                         ui.spinner();
                         ui.add_space(10.0);
-                        ui.label(egui::RichText::new(stage).size(14.0).color(pal.text_primary));
+                        ui.label(
+                            egui::RichText::new(stage)
+                                .size(14.0)
+                                .color(pal.text_primary),
+                        );
                     });
                 });
             }
@@ -317,12 +328,7 @@ impl AchlysSyncApp {
         });
     }
 
-    fn render_session_idle_state(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        pal: &Palette,
-    ) {
+    fn render_session_idle_state(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
         ui.centered_and_justified(|ui| {
             panel_card_frame(pal, pal.border, 1.0, 22).show(ui, |ui| {
                 ui.set_max_width(440.0);
@@ -594,12 +600,113 @@ impl AchlysSyncApp {
                         self.persist_settings();
                     }
                 }
+                ui.separator();
+
+                if ui
+                    .selectable_label(self.show_perf_metrics, "Perf")
+                    .on_hover_text("Toggle live pipeline performance and resource metrics")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.show_perf_metrics = !self.show_perf_metrics;
+                }
             });
 
             ui.add_space(4.0);
             ui.separator();
             ui.add_space(2.0);
             render_telemetry_footer(ui, pal, self.settings.audio_enabled, session_snap);
+
+            if self.show_perf_metrics {
+                ui.add_space(4.0);
+                self.render_perf_metrics_strip(ui, pal, session_snap);
+            }
+        });
+    }
+
+    fn render_perf_metrics_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        session_snap: &SessionSnapshot,
+    ) {
+        let totals = &session_snap.metrics.totals;
+        let rates = &session_snap.metrics.rates;
+
+        panel_card_frame(pal, pal.border, 1.0, 8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let video_line = format!(
+                "Video: Rx {:.1} | Dec {:.1} | Ren {:.1} fps | Drop {:.1}% (stale {}, bp {}) | Dec {:.2} ms | Pacing {:.1} ms | Pool {:.0}% ({}/{}) | Err {} | HW->SW {} | GL reset {}",
+                rates.received_fps,
+                rates.decoded_fps,
+                rates.rendered_fps,
+                rates.frame_drop_pct,
+                totals.video_frames_dropped_stale,
+                totals.video_packets_dropped_backpressure,
+                rates.decoder_processing_ms,
+                rates.present_interval_ms,
+                rates.pool_reuse_pct,
+                totals.pool_reuses,
+                totals.pool_reuses + totals.pool_allocations,
+                totals.video_decoder_errors,
+                totals.video_hw_fallbacks,
+                totals.video_gl_resets,
+            );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(video_line)
+                        .size(11.0)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+
+            if self.settings.audio_enabled {
+                let audio_line = format!(
+                    "Audio: {:.1} ms est. latency | {}% ringbuf | Underruns {} | Overflows {} | Trimmed {} | Opus dec {:.2} ms",
+                    rates.audio_latency_ms,
+                    totals.audio_occupancy_pct,
+                    totals.audio_underruns,
+                    totals.audio_overflows,
+                    totals.audio_trimmed_frames,
+                    rates.audio_decode_ms,
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(audio_line)
+                            .size(11.0)
+                            .color(pal.text_secondary),
+                    )
+                    .wrap(),
+                );
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                let sys_line = format!(
+                    "System: CPU {:.1}% | RAM {:.0} MB (priv {:.0} MB) | Threads {}",
+                    rates.cpu_percent,
+                    rates.ram_working_mb,
+                    rates.ram_private_mb,
+                    totals.sys_thread_count,
+                );
+                ui.label(
+                    egui::RichText::new(sys_line)
+                        .size(11.0)
+                        .color(pal.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_cursor(ui.small_button("Save Snapshot"), true)
+                        .on_hover_text("Save anonymized offline JSON snapshot to AppData")
+                        .clicked()
+                    {
+                        self.export_current_benchmark(session_snap);
+                    }
+                    if let Some((ok, ref msg)) = self.benchmark_feedback {
+                        let col = if ok { pal.status_ok } else { pal.status_warn };
+                        ui.label(egui::RichText::new(msg).size(11.0).color(col));
+                    }
+                });
+            });
         });
     }
 }

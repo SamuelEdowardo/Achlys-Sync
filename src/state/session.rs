@@ -8,6 +8,9 @@ use crate::mirror::server::{
 };
 use crate::mirror::video::{PacketPool, VideoEvent, VideoReceiver};
 use crate::mirror::VideoDecoderRunner;
+use crate::state::metrics::{
+    ComputedRates, CounterTotals, PipelineCounters, ProcessTelemetrySampler, RateTracker,
+};
 use crate::state::{AppError, ConnectionPreference, MirrorSettings};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -48,6 +51,8 @@ pub struct SessionMetrics {
     pub decoder_backend: String,
     pub audio_active: bool,
     pub audio_note: Option<String>,
+    pub totals: CounterTotals,
+    pub rates: ComputedRates,
 }
 
 impl Default for SessionMetrics {
@@ -67,6 +72,8 @@ impl Default for SessionMetrics {
             decoder_backend: String::from("Automatic"),
             audio_active: false,
             audio_note: None,
+            totals: CounterTotals::default(),
+            rates: ComputedRates::default(),
         }
     }
 }
@@ -104,6 +111,7 @@ struct ActiveSession {
 pub struct SessionManager {
     runtime: Handle,
     adb: AdbClient,
+    counters: Arc<PipelineCounters>,
     latest_frame: Arc<LatestFrameSlot>,
     snapshot_tx: watch::Sender<SessionSnapshot>,
     snapshot_rx: watch::Receiver<SessionSnapshot>,
@@ -114,17 +122,23 @@ pub struct SessionManager {
 
 impl SessionManager {
     pub fn new(runtime: Handle, adb: AdbClient, settings: &MirrorSettings) -> Self {
+        let counters = Arc::new(PipelineCounters::default());
         let (snapshot_tx, snapshot_rx) = watch::channel(SessionSnapshot::default());
         Self {
             runtime,
             adb,
-            latest_frame: Arc::new(LatestFrameSlot::new()),
+            counters: Arc::clone(&counters),
+            latest_frame: Arc::new(LatestFrameSlot::with_counters(counters)),
             snapshot_tx,
             snapshot_rx,
             active: None,
             volume_bits: Arc::new(AtomicU32::new(settings.audio_volume.to_bits())),
             muted: Arc::new(AtomicBool::new(settings.audio_muted)),
         }
+    }
+
+    pub fn counters(&self) -> Arc<PipelineCounters> {
+        Arc::clone(&self.counters)
     }
 
     pub fn update_adb(&mut self, adb: AdbClient) {
@@ -154,7 +168,9 @@ impl SessionManager {
 
     pub fn switch_transport(&self, target_serial: String) {
         if let Some(ref active) = self.active {
-            let _ = active.cmd_tx.try_send(SessionCommand::SwitchTransport(target_serial));
+            let _ = active
+                .cmd_tx
+                .try_send(SessionCommand::SwitchTransport(target_serial));
         }
     }
 
@@ -162,7 +178,9 @@ impl SessionManager {
         self.set_audio_volume(settings.audio_volume);
         self.set_audio_muted(settings.audio_muted);
         if let Some(ref active) = self.active {
-            let _ = active.cmd_tx.try_send(SessionCommand::ReloadSettings(settings));
+            let _ = active
+                .cmd_tx
+                .try_send(SessionCommand::ReloadSettings(settings));
         }
     }
 
@@ -200,6 +218,7 @@ impl SessionManager {
         }
 
         self.latest_frame.clear();
+        self.counters.reset_stream_counters();
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (control_tx, control_rx) = mpsc::channel::<ControlMessage>(CONTROL_CHANNEL_CAP);
         let (failover_tx, failover_rx) = watch::channel(fallback_serial);
@@ -226,6 +245,7 @@ impl SessionManager {
         let runtime_ctx = SessionRuntime {
             adb: self.adb.clone(),
             egui_ctx,
+            counters: Arc::clone(&self.counters),
             latest_frame: Arc::clone(&self.latest_frame),
             snapshot_tx: self.snapshot_tx.clone(),
             cancel_rx,
@@ -234,11 +254,13 @@ impl SessionManager {
             cmd_rx,
             volume_bits: Arc::clone(&self.volume_bits),
             muted: Arc::clone(&self.muted),
-            packet_pool: PacketPool::new(),
+            packet_pool: PacketPool::with_counters(Arc::clone(&self.counters)),
         };
 
         let coordinator_task = self.runtime.spawn(async move {
-            runtime_ctx.run_lifecycle(serial, settings, control_rx).await;
+            runtime_ctx
+                .run_lifecycle(serial, settings, control_rx)
+                .await;
         });
 
         self.active = Some(ActiveSession {
@@ -261,16 +283,18 @@ impl SessionManager {
         drop(active.control_tx);
         drop(active.cmd_tx);
 
-        // Wait briefly for deterministic server/socket cleanup without hanging the GUI thread.
+        // Bound wait on UI thread and force abort if ADB/socket teardown stalls so GUI never freezes.
         let handle = active.coordinator_task;
-        self.runtime.block_on(async {
-            if tokio::time::timeout(Duration::from_secs(2), handle)
+        let abort_handle = handle.abort_handle();
+        let finished = self.runtime.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(350), handle)
                 .await
-                .is_err()
-            {
-                warn!("Session shutdown wait exceeded 2s timeout");
-            }
+                .is_ok()
         });
+        if !finished {
+            warn!("Session shutdown exceeded 350ms grace window; forcing coordinator abort");
+            abort_handle.abort();
+        }
 
         self.latest_frame.clear();
         let current = self.snapshot_rx.borrow().clone();
@@ -298,6 +322,7 @@ impl Drop for SessionManager {
 struct SessionRuntime {
     adb: AdbClient,
     egui_ctx: egui::Context,
+    counters: Arc<PipelineCounters>,
     latest_frame: Arc<LatestFrameSlot>,
     snapshot_tx: watch::Sender<SessionSnapshot>,
     cancel_rx: watch::Receiver<bool>,
@@ -347,7 +372,8 @@ impl SessionRuntime {
         mut settings: MirrorSettings,
         control_rx: mpsc::Receiver<ControlMessage>,
     ) {
-        let (input_socket_tx, input_socket_rx) = mpsc::channel::<Option<TcpStream>>(SOCKET_SWAP_CAP);
+        let (input_socket_tx, input_socket_rx) =
+            mpsc::channel::<Option<TcpStream>>(SOCKET_SWAP_CAP);
         let input_task = {
             let cancel_rx = self.cancel_rx.clone();
             tokio::spawn(async move {
@@ -364,8 +390,12 @@ impl SessionRuntime {
             }
 
             let current_transport = ConnectionType::from_serial(&current_serial);
-            let offload_target =
-                resolve_offload_target(&self.offload_rx, &current_serial, &settings, skip_offload_once);
+            let offload_target = resolve_offload_target(
+                &self.offload_rx,
+                &current_serial,
+                &settings,
+                skip_offload_once,
+            );
             skip_offload_once = false;
 
             let primary_scope = if offload_target.is_some() {
@@ -373,7 +403,12 @@ impl SessionRuntime {
             } else {
                 StreamScope::Full
             };
-            self.mark_attempt_starting(&current_serial, current_transport, &settings, primary_scope);
+            self.mark_attempt_starting(
+                &current_serial,
+                current_transport,
+                &settings,
+                primary_scope,
+            );
 
             let streams = match self
                 .launch_primary_with_commands(
@@ -480,12 +515,17 @@ impl SessionRuntime {
             match outcome {
                 AttemptOutcome::Cancelled => break None,
                 AttemptOutcome::SwitchTo(target) => {
-                    info!("Switching active mirror transport from {} to {}", current_serial, target);
+                    info!(
+                        "Switching active mirror transport from {} to {}",
+                        current_serial, target
+                    );
                     current_serial = target;
                     failover_attempted = false;
                 }
                 AttemptOutcome::Reload(new_settings) => {
-                    info!("Restarting mirror session cleanly to apply updated audio/stream settings");
+                    info!(
+                        "Restarting mirror session cleanly to apply updated audio/stream settings"
+                    );
                     settings = new_settings;
                     failover_attempted = false;
                 }
@@ -493,9 +533,12 @@ impl SessionRuntime {
                     let err = maybe_err.unwrap_or_else(|| {
                         AppError::StreamError("Video stream ended unexpectedly".into())
                     });
-                    if let Some(alt) =
-                        pick_failover_target(&settings, &self.failover_rx, &current_serial, failover_attempted)
-                    {
+                    if let Some(alt) = pick_failover_target(
+                        &settings,
+                        &self.failover_rx,
+                        &current_serial,
+                        failover_attempted,
+                    ) {
                         warn!(
                             "{} connection dropped ({}); automatically switching to {}",
                             current_transport.label(),
@@ -734,18 +777,20 @@ impl SessionRuntime {
         input_socket_tx: &mpsc::Sender<Option<TcpStream>>,
     ) -> AttemptOutcome {
         let (video_tx, video_rx) = mpsc::channel::<VideoEvent>(VIDEO_PACKET_CHANNEL_CAP);
-        let video_task = {
+        let mut video_task = {
             let cancel_rx = self.cancel_rx.clone();
             let pool = Arc::clone(&self.packet_pool);
+            let counters = Arc::clone(&self.counters);
             tokio::spawn(async move {
-                VideoReceiver::run(video_stream, video_tx, pool, cancel_rx).await
+                VideoReceiver::run(video_stream, video_tx, pool, counters, cancel_rx).await
             })
         };
         let video_abort = video_task.abort_handle();
 
-        let decoder_task = {
+        let mut decoder_task = {
             let latest_frame = Arc::clone(&self.latest_frame);
             let pool = Arc::clone(&self.packet_pool);
+            let counters = Arc::clone(&self.counters);
             let egui_ctx = self.egui_ctx.clone();
             let snapshot_tx = self.snapshot_tx.clone();
             let hw_mode = settings.hw_decode;
@@ -754,6 +799,7 @@ impl SessionRuntime {
                     video_rx,
                     latest_frame,
                     pool,
+                    counters,
                     egui_ctx,
                     hw_mode,
                     move |w, h, fps, latency_ms, backend| {
@@ -781,6 +827,7 @@ impl SessionRuntime {
                 muted: Arc::clone(&self.muted),
                 preferred_output_device: settings.audio_output_device.clone(),
                 buffer_mode: settings.audio_buffer_mode,
+                counters: Arc::clone(&self.counters),
             };
             tokio::spawn(async move {
                 AudioPipeline::run(audio_stream, audio_cfg, cancel_rx, move |active, note| {
@@ -800,27 +847,56 @@ impl SessionRuntime {
             })
         });
 
-        let outcome = tokio::select! {
-            biased;
-            _ = self.cancel_rx.changed() => {
-                info!("Mirroring session cancelled by user");
-                AttemptOutcome::Cancelled
+        let mut metrics_tick = tokio::time::interval(Duration::from_secs(1));
+        metrics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut rate_tracker = RateTracker::default();
+        let mut sys_sampler = ProcessTelemetrySampler::new();
+        sys_sampler.sample_into(&self.counters);
+        let mut last_tick_at = Instant::now();
+
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                _ = self.cancel_rx.changed() => {
+                    info!("Mirroring session cancelled by user");
+                    break AttemptOutcome::Cancelled;
+                }
+                maybe_cmd = self.cmd_rx.recv() => match maybe_cmd {
+                    Some(SessionCommand::SwitchTransport(target)) => {
+                        break AttemptOutcome::SwitchTo(target);
+                    }
+                    Some(SessionCommand::ReloadSettings(new_settings)) => {
+                        break AttemptOutcome::Reload(new_settings);
+                    }
+                    None => break AttemptOutcome::Cancelled,
+                },
+                res = &mut video_task => {
+                    break AttemptOutcome::Ended(match res {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => Some(err),
+                        Err(join_err) => Some(AppError::StreamError(join_err.to_string())),
+                    });
+                }
+                res = &mut decoder_task => {
+                    break AttemptOutcome::Ended(match res {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => Some(err),
+                        Err(join_err) => Some(AppError::DecoderError(join_err.to_string())),
+                    });
+                }
+                _ = metrics_tick.tick() => {
+                    sys_sampler.sample_into(&self.counters);
+                    let elapsed = last_tick_at.elapsed().as_secs_f32();
+                    last_tick_at = Instant::now();
+                    let totals = self.counters.snapshot_totals();
+                    let rates = rate_tracker.compute_step(&totals, elapsed);
+                    self.snapshot_tx.send_modify(|s| {
+                        s.metrics.totals = totals;
+                        s.metrics.rates = rates;
+                    });
+                    self.egui_ctx.request_repaint();
+                }
             }
-            maybe_cmd = self.cmd_rx.recv() => match maybe_cmd {
-                Some(SessionCommand::SwitchTransport(target)) => AttemptOutcome::SwitchTo(target),
-                Some(SessionCommand::ReloadSettings(new_settings)) => AttemptOutcome::Reload(new_settings),
-                None => AttemptOutcome::Cancelled,
-            },
-            res = video_task => AttemptOutcome::Ended(match res {
-                Ok(Ok(())) => None,
-                Ok(Err(err)) => Some(err),
-                Err(join_err) => Some(AppError::StreamError(join_err.to_string())),
-            }),
-            res = decoder_task => AttemptOutcome::Ended(match res {
-                Ok(Ok(())) => None,
-                Ok(Err(err)) => Some(err),
-                Err(join_err) => Some(AppError::DecoderError(join_err.to_string())),
-            }),
         };
 
         // Strict attempt cleanup before any switch/failover or final exit.

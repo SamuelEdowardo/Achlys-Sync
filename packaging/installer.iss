@@ -1,6 +1,6 @@
 ; Inno Setup 6 script for Achlys Sync
 #define MyAppName "Achlys Sync"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.4.0"
 #define MyAppPublisher "Achlys Sync"
 #define MyAppExeName "AchlysSync.exe"
 

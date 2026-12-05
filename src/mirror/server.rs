@@ -48,6 +48,62 @@ enum TunnelKind {
     Forward { local_port: u16 },
 }
 
+struct LaunchCleanupGuard {
+    adb: AdbClient,
+    serial: String,
+    scid: u32,
+    socket_name: String,
+    tunnel_kind: TunnelKind,
+    tunnel_removed: bool,
+    child: Option<Child>,
+    log_task: Option<tokio::task::JoinHandle<()>>,
+    disarmed: bool,
+}
+
+impl LaunchCleanupGuard {
+    fn into_handle(mut self) -> ServerHandle {
+        self.disarmed = true;
+        ServerHandle {
+            adb: self.adb.clone(),
+            serial: std::mem::take(&mut self.serial),
+            scid: self.scid,
+            socket_name: std::mem::take(&mut self.socket_name),
+            tunnel_kind: self.tunnel_kind,
+            tunnel_removed: self.tunnel_removed,
+            child: self.child.take(),
+            log_task: self.log_task.take(),
+        }
+    }
+}
+
+impl Drop for LaunchCleanupGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Some(ref mut child) = self.child {
+            let _ = child.start_kill();
+        }
+        if let Some(ref log_task) = self.log_task {
+            log_task.abort();
+        }
+        let adb = self.adb.clone();
+        let serial = std::mem::take(&mut self.serial);
+        let socket_name = std::mem::take(&mut self.socket_name);
+        let tunnel_kind = self.tunnel_kind;
+        let tunnel_removed = self.tunnel_removed;
+        let scid = self.scid;
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if !tunnel_removed {
+                    cleanup_adb_tunnel(&adb, &serial, &socket_name, tunnel_kind).await;
+                }
+                let _ = adb.kill_remote_scrcpy_scid(&serial, scid).await;
+            });
+        }
+    }
+}
+
 pub struct ServerHandle {
     adb: AdbClient,
     serial: String,
@@ -103,7 +159,10 @@ fn generate_scid() -> u32 {
     (nanos ^ pid.rotate_left(13)) & 0x7FFF_FFFF
 }
 
-pub async fn launch_server(adb: &AdbClient, config: &ServerLaunchConfig) -> AppResult<ServerStreams> {
+pub async fn launch_server(
+    adb: &AdbClient,
+    config: &ServerLaunchConfig,
+) -> AppResult<ServerStreams> {
     validate_serial(&config.serial)?;
     let server_path = locate_scrcpy_server()?;
 
@@ -117,7 +176,23 @@ pub async fn launch_server(adb: &AdbClient, config: &ServerLaunchConfig) -> AppR
     let (tunnel_kind, mut reverse_listener) =
         open_adb_tunnel(adb, &config.serial, scid, &socket_name).await?;
 
-    let want_video = matches!(config.scope, StreamScope::Full | StreamScope::VideoControlOnly);
+    // Guard ensures cancelled mid-launch attempts never leave tunnels or ADB child processes alive.
+    let mut guard = LaunchCleanupGuard {
+        adb: adb.clone(),
+        serial: config.serial.clone(),
+        scid,
+        socket_name: socket_name.clone(),
+        tunnel_kind,
+        tunnel_removed: false,
+        child: None,
+        log_task: None,
+        disarmed: false,
+    };
+
+    let want_video = matches!(
+        config.scope,
+        StreamScope::Full | StreamScope::VideoControlOnly
+    );
     let want_control = want_video;
     let want_audio = matches!(config.scope, StreamScope::Full) && config.settings.audio_enabled
         || matches!(config.scope, StreamScope::AudioOnly);
@@ -136,21 +211,14 @@ pub async fn launch_server(adb: &AdbClient, config: &ServerLaunchConfig) -> AppR
         .map_err(|e| AppError::ServerStartFailed(format!("Failed spawning scrcpy-server: {e}")))?;
 
     let log_task = spawn_server_logger(&mut child);
-
-    let mut handle = ServerHandle {
-        adb: adb.clone(),
-        serial: config.serial.clone(),
-        scid,
-        socket_name: socket_name.clone(),
-        tunnel_kind,
-        tunnel_removed: false,
-        child: Some(child),
-        log_task: Some(log_task),
-    };
+    guard.child = Some(child);
+    guard.log_task = Some(log_task);
 
     let connect_res = match tunnel_kind {
         TunnelKind::Reverse => {
-            let listener = reverse_listener.take().expect("listener present for reverse");
+            let listener = reverse_listener
+                .take()
+                .expect("listener present for reverse");
             accept_reverse_sockets(listener, want_video, want_audio, want_control).await
         }
         TunnelKind::Forward { local_port } => {
@@ -160,7 +228,9 @@ pub async fn launch_server(adb: &AdbClient, config: &ServerLaunchConfig) -> AppR
 
     // Always clean up ADB port forwarding rules once sockets are opened (or on failure).
     cleanup_adb_tunnel(adb, &config.serial, &socket_name, tunnel_kind).await;
-    handle.tunnel_removed = true;
+    guard.tunnel_removed = true;
+
+    let mut handle = guard.into_handle();
 
     let (mut video, mut audio, mut control) = match connect_res {
         Ok(streams) => streams,
@@ -203,7 +273,10 @@ pub fn build_scrcpy_server_args(
     scid: u32,
     tunnel_forward: bool,
 ) -> Vec<String> {
-    let want_video = matches!(config.scope, StreamScope::Full | StreamScope::VideoControlOnly);
+    let want_video = matches!(
+        config.scope,
+        StreamScope::Full | StreamScope::VideoControlOnly
+    );
     let want_control = want_video;
     let want_audio = matches!(config.scope, StreamScope::Full) && config.settings.audio_enabled
         || matches!(config.scope, StreamScope::AudioOnly);
@@ -324,7 +397,9 @@ async fn accept_optional_reverse(
     }
     let (sock, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await
-        .map_err(|_| AppError::ServerStartFailed(format!("Timed out waiting for {label} socket")))??;
+        .map_err(|_| {
+            AppError::ServerStartFailed(format!("Timed out waiting for {label} socket"))
+        })??;
     Ok(Some(sock))
 }
 
@@ -363,9 +438,7 @@ async fn connect_next_forward_socket(local_port: u16, label: &str) -> AppResult<
         TcpStream::connect(("127.0.0.1", local_port)),
     )
     .await
-    .map_err(|_| {
-        AppError::ServerStartFailed(format!("Timed out connecting {label} socket"))
-    })?
+    .map_err(|_| AppError::ServerStartFailed(format!("Timed out connecting {label} socket")))?
     .map_err(Into::into)
 }
 
@@ -394,8 +467,10 @@ async fn connect_forward_sockets(
     want_control: bool,
 ) -> AppResult<(Option<TcpStream>, Option<TcpStream>, Option<TcpStream>)> {
     let mut connected_first = false;
-    let video = connect_optional_forward(local_port, want_video, &mut connected_first, "video").await?;
-    let audio = connect_optional_forward(local_port, want_audio, &mut connected_first, "audio").await?;
+    let video =
+        connect_optional_forward(local_port, want_video, &mut connected_first, "video").await?;
+    let audio =
+        connect_optional_forward(local_port, want_audio, &mut connected_first, "audio").await?;
     let control =
         connect_optional_forward(local_port, want_control, &mut connected_first, "control").await?;
     Ok((video, audio, control))

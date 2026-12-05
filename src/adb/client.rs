@@ -1,13 +1,12 @@
 use crate::adb::connection::{
     validate_ip_or_host, validate_mdns_service_name, validate_pairing_code, validate_port,
-    validate_serial,
+    validate_serial, zeroize_bytes, zeroize_string,
 };
 use crate::adb::discovery::{
     group_logical_devices, matches_preference, parse_adb_devices_with_bt_pan,
     parse_adb_mdns_services, parse_android_bt_pan_ip, parse_android_wlan_ip, parse_wm_size,
-    query_windows_bluetooth_devices, AdbDeviceEntry, AndroidDeviceInfo,
-    DeviceAuthState, DiscoverySnapshot, LogicalDeviceGroup, MdnsAdbService, MdnsServiceKind,
-    PreferredTransport,
+    query_windows_bluetooth_devices, AdbDeviceEntry, AndroidDeviceInfo, DeviceAuthState,
+    DiscoverySnapshot, LogicalDeviceGroup, MdnsAdbService, MdnsServiceKind, PreferredTransport,
 };
 use crate::state::{AppError, AppResult, ConnectionPreference};
 use std::collections::{HashMap, HashSet};
@@ -67,8 +66,7 @@ impl HybridProvisionReport {
 }
 
 fn fmt_rtt_suffix(rtt: Option<f32>) -> String {
-    rtt.map(|ms| format!(" ({ms:.1} ms)"))
-        .unwrap_or_default()
+    rtt.map(|ms| format!(" ({ms:.1} ms)")).unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -81,15 +79,9 @@ pub struct AdbClient {
 
 impl AdbClient {
     pub fn locate() -> AppResult<Self> {
-        if let Some(path) = find_bundled_adb() {
-            return Ok(Self::with_path(path));
-        }
-        if let Ok(output) = std::process::Command::new("adb").arg("version").output() {
-            if output.status.success() {
-                return Ok(Self::with_path(PathBuf::from("adb")));
-            }
-        }
-        Err(AppError::AdbMissing)
+        find_bundled_adb()
+            .map(Self::with_path)
+            .ok_or(AppError::AdbMissing)
     }
 
     pub fn with_path(adb_path: PathBuf) -> Self {
@@ -108,6 +100,7 @@ impl AdbClient {
     pub fn base_command(&self) -> Command {
         let mut cmd = Command::new(&self.adb_path);
         cmd.env("ADB_MDNS_AUTO_CONNECT", "adb-tls-connect,adb");
+        cmd.kill_on_drop(true);
         #[cfg(windows)]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
@@ -154,6 +147,9 @@ impl AdbClient {
     }
 
     pub fn kill_server_blocking(&self) {
+        if !self.adb_path.is_absolute() || !self.adb_path.exists() {
+            return;
+        }
         let mut cmd = std::process::Command::new(&self.adb_path);
         cmd.arg("kill-server")
             .stdin(Stdio::null())
@@ -262,7 +258,10 @@ impl AdbClient {
             .unwrap_or_else(|| "Unknown".into());
 
         let resolution = self
-            .run_args(&["-s", &entry.serial, "shell", "wm", "size"], ADB_CMD_TIMEOUT)
+            .run_args(
+                &["-s", &entry.serial, "shell", "wm", "size"],
+                ADB_CMD_TIMEOUT,
+            )
             .await
             .ok()
             .and_then(|out| parse_wm_size(&out));
@@ -317,7 +316,11 @@ impl AdbClient {
                 let (d, m, b) = tokio::join!(self.devices(), self.mdns_services(), bt_fut);
                 (d, m, b.unwrap_or((false, Vec::new())))
             } else {
-                (self.devices().await, (true, Vec::new()), (false, Vec::new()))
+                (
+                    self.devices().await,
+                    (true, Vec::new()),
+                    (false, Vec::new()),
+                )
             };
 
         let entries = devices_res?;
@@ -331,9 +334,15 @@ impl AdbClient {
         let mut logical_devices = group_logical_devices(&entries_with_hw, pref);
 
         for grp in &mut logical_devices {
-            grp.usb_rtt_ms = self.resolve_link_rtt(grp.usb_serial.as_deref(), measure_rtt).await;
-            grp.wifi_rtt_ms = self.resolve_link_rtt(grp.wifi_serial.as_deref(), measure_rtt).await;
-            grp.bt_pan_rtt_ms = self.resolve_link_rtt(grp.bt_pan_serial.as_deref(), measure_rtt).await;
+            grp.usb_rtt_ms = self
+                .resolve_link_rtt(grp.usb_serial.as_deref(), measure_rtt)
+                .await;
+            grp.wifi_rtt_ms = self
+                .resolve_link_rtt(grp.wifi_serial.as_deref(), measure_rtt)
+                .await;
+            grp.bt_pan_rtt_ms = self
+                .resolve_link_rtt(grp.bt_pan_serial.as_deref(), measure_rtt)
+                .await;
         }
 
         let active_device = self
@@ -414,7 +423,10 @@ impl AdbClient {
 
         for cmd_args in [
             ["-s", usb_serial, "shell", "ip", "-4", "route"].as_slice(),
-            ["-s", usb_serial, "shell", "ip", "-4", "addr", "show", "wlan0"].as_slice(),
+            [
+                "-s", usb_serial, "shell", "ip", "-4", "addr", "show", "wlan0",
+            ]
+            .as_slice(),
             ["-s", usb_serial, "shell", "getprop", "dhcp.wlan0.ipaddress"].as_slice(),
         ] {
             if let Ok(out) = self.run_args(cmd_args, Duration::from_secs(4)).await {
@@ -473,7 +485,8 @@ impl AdbClient {
         let wifi_already = is_authorized_serial(&existing, wifi_target.as_deref());
         let bt_already = is_authorized_serial(&existing, bt_pan_target.as_deref());
 
-        let need_tcpip = (wifi_ip.is_some() && !wifi_already) || (bt_pan_ip.is_some() && !bt_already);
+        let need_tcpip =
+            (wifi_ip.is_some() && !wifi_already) || (bt_pan_ip.is_some() && !bt_already);
         if need_tcpip {
             info!(
                 "Enabling TCP/IP ADB on port {} via USB {}",
@@ -484,11 +497,16 @@ impl AdbClient {
                 .await?;
         }
 
-        let mut connected_wifi: Option<String> = if wifi_already { wifi_target.clone() } else { None };
+        let mut connected_wifi: Option<String> = if wifi_already {
+            wifi_target.clone()
+        } else {
+            None
+        };
         let mut last_wifi_err = None;
         if let (Some(ip), None) = (&wifi_ip, &connected_wifi) {
             for attempt in 0..5 {
-                tokio::time::sleep(Duration::from_millis(if attempt == 0 { 650 } else { 400 })).await;
+                tokio::time::sleep(Duration::from_millis(if attempt == 0 { 650 } else { 400 }))
+                    .await;
                 match self.connect(ip, DEFAULT_ADB_TCPIP_PORT).await {
                     Ok(_) => {
                         connected_wifi = wifi_target.clone();
@@ -499,7 +517,11 @@ impl AdbClient {
             }
         }
 
-        let mut connected_bt: Option<String> = if bt_already { bt_pan_target.clone() } else { None };
+        let mut connected_bt: Option<String> = if bt_already {
+            bt_pan_target.clone()
+        } else {
+            None
+        };
         if let (Some(ip), None) = (&bt_pan_ip, &connected_bt) {
             if self.connect(ip, DEFAULT_ADB_TCPIP_PORT).await.is_ok() {
                 connected_bt = bt_pan_target.clone();
@@ -552,9 +574,7 @@ impl AdbClient {
             if let Some(conn) = discovered.iter().find(|s| {
                 s.kind == MdnsServiceKind::TlsConnect
                     && (s.host == host
-                        || hint
-                            .as_deref()
-                            .is_some_and(|h| s.serial_hint() == Some(h)))
+                        || hint.as_deref().is_some_and(|h| s.serial_hint() == Some(h)))
             }) {
                 if self.connect(&conn.host, conn.port).await.is_ok() {
                     return Ok("Paired and connected wirelessly".into());
@@ -568,7 +588,7 @@ impl AdbClient {
     /// Pairs with Android Wireless Debugging using stdin so pairing codes never appear in process args or logs.
     pub async fn pair(&self, host: &str, port: u16, pairing_code: &str) -> AppResult<String> {
         let host = validate_ip_or_host(host)?;
-        let code = validate_pairing_code(pairing_code)?;
+        let mut code = validate_pairing_code(pairing_code)?;
         let target = format!("{host}:{port}");
         info!("Initiating ADB wireless pairing with {}", target);
 
@@ -578,9 +598,13 @@ impl AdbClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| AppError::AdbFailed(format!("Could not run adb pair: {e}")))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                zeroize_string(&mut code);
+                return Err(AppError::AdbFailed(format!("Could not run adb pair: {e}")));
+            }
+        };
 
         if let Some(mut stdin) = child.stdin.take() {
             let mut line = Vec::with_capacity(code.len() + 1);
@@ -588,7 +612,9 @@ impl AdbClient {
             line.push(b'\n');
             let _ = stdin.write_all(&line).await;
             let _ = stdin.shutdown().await;
+            zeroize_bytes(&mut line);
         }
+        zeroize_string(&mut code);
 
         let output = tokio::time::timeout(ADB_PAIR_TIMEOUT, child.wait_with_output())
             .await
@@ -597,7 +623,9 @@ impl AdbClient {
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        let combined = format!("{} {}", stdout.trim(), stderr.trim()).trim().to_string();
+        let combined = format!("{} {}", stdout.trim(), stderr.trim())
+            .trim()
+            .to_string();
 
         if !output.status.success() || combined.to_lowercase().contains("failed") {
             return Err(AppError::AdbFailed(if combined.is_empty() {
@@ -615,7 +643,9 @@ impl AdbClient {
         let target = format!("{host}:{port}");
         info!("Connecting ADB TCP/IP to {}", target);
 
-        let out = self.run_args(&["connect", &target], ADB_CMD_TIMEOUT).await?;
+        let out = self
+            .run_args(&["connect", &target], ADB_CMD_TIMEOUT)
+            .await?;
         let lower = out.to_lowercase();
         if lower.contains("failed")
             || lower.contains("unable to connect")
@@ -629,16 +659,18 @@ impl AdbClient {
 
     pub async fn disconnect(&self, target: &str) -> AppResult<()> {
         validate_serial(target)?;
-        let _ = self.run_args(&["disconnect", target], ADB_CMD_TIMEOUT).await?;
+        let _ = self
+            .run_args(&["disconnect", target], ADB_CMD_TIMEOUT)
+            .await?;
         lock_unpoison(&self.bt_pan_serials).remove(target);
         Ok(())
     }
 
     pub async fn push_file(&self, serial: &str, local: &Path, remote: &str) -> AppResult<()> {
         validate_serial(serial)?;
-        let local_str = local.to_str().ok_or_else(|| {
-            AppError::InvalidInput("Server path contains invalid UTF-8".into())
-        })?;
+        let local_str = local
+            .to_str()
+            .ok_or_else(|| AppError::InvalidInput("Server path contains invalid UTF-8".into()))?;
         debug!("Pushing {} to {}:{}", local_str, serial, remote);
         self.run_args(&["-s", serial, "push", local_str, remote], ADB_PUSH_TIMEOUT)
             .await?;
@@ -745,12 +777,28 @@ fn pick_default_group(
 }
 
 pub fn find_resource_path(relative: &str) -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent().map(Path::to_path_buf);
-        for _ in 0..6 {
+    if relative.is_empty() || relative.contains("..") {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+
+    // Production / portable bundle layout: <exe_dir>/resources/<relative>
+    let direct = exe_dir.join("resources").join(relative);
+    if direct.exists() {
+        return Some(direct);
+    }
+
+    // Development / cargo test fallback strictly when running inside a Cargo `target` directory.
+    let in_target_tree = exe
+        .components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new("target"));
+    if in_target_tree {
+        let mut cur = Some(exe_dir.to_path_buf());
+        for _ in 0..8 {
             if let Some(dir) = cur {
                 let candidate = dir.join("resources").join(relative);
-                if candidate.exists() {
+                if dir.join("Cargo.toml").exists() && candidate.exists() {
                     return Some(candidate);
                 }
                 cur = dir.parent().map(Path::to_path_buf);
@@ -758,10 +806,6 @@ pub fn find_resource_path(relative: &str) -> Option<PathBuf> {
                 break;
             }
         }
-    }
-    let cwd_candidate = PathBuf::from("resources").join(relative);
-    if cwd_candidate.exists() {
-        return Some(cwd_candidate);
     }
     None
 }

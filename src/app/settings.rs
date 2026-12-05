@@ -245,11 +245,7 @@ impl AchlysSyncApp {
         ui.end_row();
     }
 
-    fn render_audio_settings_rows(
-        &mut self,
-        ui: &mut egui::Ui,
-        outcome: &mut SettingsEditOutcome,
-    ) {
+    fn render_audio_settings_rows(&mut self, ui: &mut egui::Ui, outcome: &mut SettingsEditOutcome) {
         ui.label("Audio Forwarding");
         ui.vertical(|ui| {
             if ui
@@ -396,11 +392,7 @@ impl AchlysSyncApp {
                     PreferredTransport::BluetoothPanFirst,
                 ] {
                     if ui
-                        .selectable_value(
-                            &mut self.settings.transport_priority,
-                            prio,
-                            prio.label(),
-                        )
+                        .selectable_value(&mut self.settings.transport_priority, prio, prio.label())
                         .changed()
                     {
                         outcome.dirty = true;

@@ -69,14 +69,7 @@ impl ServerHandle {
             log_task.abort();
         }
         if !self.tunnel_removed {
-            match self.tunnel_kind {
-                TunnelKind::Reverse => {
-                    let _ = self.adb.reverse_remove(&self.serial, &self.socket_name).await;
-                }
-                TunnelKind::Forward { local_port } => {
-                    let _ = self.adb.forward_remove(&self.serial, local_port).await;
-                }
-            }
+            cleanup_adb_tunnel(&self.adb, &self.serial, &self.socket_name, self.tunnel_kind).await;
             self.tunnel_removed = true;
         }
         let _ = self
@@ -121,50 +114,100 @@ pub async fn launch_server(adb: &AdbClient, config: &ServerLaunchConfig) -> AppR
 
     let scid = generate_scid();
     let socket_name = format!("scrcpy_{scid:08x}");
-    let port_count = TUNNEL_PORT_END - TUNNEL_PORT_START + 1;
-    let port_offset = (scid as u16) % port_count;
+    let (tunnel_kind, mut reverse_listener) =
+        open_adb_tunnel(adb, &config.serial, scid, &socket_name).await?;
 
-    // Try `adb reverse` first (lowest setup friction over USB); fall back to `adb forward`.
-    let mut reverse_listener: Option<TcpListener> = None;
-    let mut tunnel_kind: Option<TunnelKind> = None;
-
-    for i in 0..port_count {
-        let port = TUNNEL_PORT_START + ((port_offset + i) % port_count);
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
-            if adb.reverse(&config.serial, &socket_name, port).await.is_ok() {
-                reverse_listener = Some(listener);
-                tunnel_kind = Some(TunnelKind::Reverse);
-                info!("ADB reverse tunnel active on 127.0.0.1:{} (scid={:08x})", port, scid);
-                break;
-            }
-        }
-    }
-
-    if tunnel_kind.is_none() {
-        for i in 0..port_count {
-            let port = TUNNEL_PORT_START + ((port_offset + i) % port_count);
-            if adb.forward(&config.serial, port, &socket_name).await.is_ok() {
-                tunnel_kind = Some(TunnelKind::Forward { local_port: port });
-                info!("ADB forward tunnel active on 127.0.0.1:{} (scid={:08x})", port, scid);
-                break;
-            }
-        }
-    }
-
-    let tunnel_kind = tunnel_kind.ok_or_else(|| {
-        AppError::ServerStartFailed("Could not open ADB reverse or forward tunnel".into())
-    })?;
-
-    let tunnel_forward = matches!(tunnel_kind, TunnelKind::Forward { .. });
     let want_video = matches!(config.scope, StreamScope::Full | StreamScope::VideoControlOnly);
     let want_control = want_video;
-    let want_audio = match config.scope {
-        StreamScope::Full => config.settings.audio_enabled,
-        StreamScope::VideoControlOnly => false,
-        StreamScope::AudioOnly => true,
+    let want_audio = matches!(config.scope, StreamScope::Full) && config.settings.audio_enabled
+        || matches!(config.scope, StreamScope::AudioOnly);
+
+    let tunnel_forward = matches!(tunnel_kind, TunnelKind::Forward { .. });
+    let args = build_scrcpy_server_args(config, scid, tunnel_forward);
+
+    let mut cmd = adb.base_command();
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::ServerStartFailed(format!("Failed spawning scrcpy-server: {e}")))?;
+
+    let log_task = spawn_server_logger(&mut child);
+
+    let mut handle = ServerHandle {
+        adb: adb.clone(),
+        serial: config.serial.clone(),
+        scid,
+        socket_name: socket_name.clone(),
+        tunnel_kind,
+        tunnel_removed: false,
+        child: Some(child),
+        log_task: Some(log_task),
     };
 
-    let audio_dup = config.settings.audio_dup;
+    let connect_res = match tunnel_kind {
+        TunnelKind::Reverse => {
+            let listener = reverse_listener.take().expect("listener present for reverse");
+            accept_reverse_sockets(listener, want_video, want_audio, want_control).await
+        }
+        TunnelKind::Forward { local_port } => {
+            connect_forward_sockets(local_port, want_video, want_audio, want_control).await
+        }
+    };
+
+    // Always clean up ADB port forwarding rules once sockets are opened (or on failure).
+    cleanup_adb_tunnel(adb, &config.serial, &socket_name, tunnel_kind).await;
+    handle.tunnel_removed = true;
+
+    let (mut video, mut audio, mut control) = match connect_res {
+        Ok(streams) => streams,
+        Err(err) => {
+            handle.shutdown().await;
+            return Err(err);
+        }
+    };
+
+    if let Some(ref ctrl) = control {
+        let _ = ctrl.set_nodelay(true);
+    }
+
+    let mut dev_meta = [0u8; DEVICE_NAME_FIELD_LENGTH];
+    if let Some(first_sock) = video.as_mut().or(audio.as_mut()).or(control.as_mut()) {
+        tokio::time::timeout(Duration::from_secs(6), first_sock.read_exact(&mut dev_meta))
+            .await
+            .map_err(|_| AppError::StreamError("Timed out waiting for device metadata".into()))?
+            .map_err(|e| AppError::StreamError(format!("Failed reading device metadata: {e}")))?;
+    }
+
+    let device_name = decode_device_name(&dev_meta);
+    info!(
+        "Connected to scrcpy-server ({:?}, scid={:08x}) on device '{}'",
+        config.scope, scid, device_name
+    );
+
+    Ok(ServerStreams {
+        device_name,
+        video,
+        audio,
+        control,
+        handle,
+    })
+}
+
+/// Builds ADB shell arguments for launching scrcpy-server with the requested stream scope.
+pub fn build_scrcpy_server_args(
+    config: &ServerLaunchConfig,
+    scid: u32,
+    tunnel_forward: bool,
+) -> Vec<String> {
+    let want_video = matches!(config.scope, StreamScope::Full | StreamScope::VideoControlOnly);
+    let want_control = want_video;
+    let want_audio = matches!(config.scope, StreamScope::Full) && config.settings.audio_enabled
+        || matches!(config.scope, StreamScope::AudioOnly);
+
     let max_size = config.settings.resolution.max_size();
     let bitrate = config.settings.bitrate.bits_per_sec();
     let max_fps = config.settings.fps;
@@ -206,91 +249,83 @@ pub async fn launch_server(adb: &AdbClient, config: &ServerLaunchConfig) -> AppR
     if want_audio {
         args.push("audio_codec=opus".to_string());
         args.push("audio_bit_rate=128000".to_string());
-        if audio_dup {
+        if config.settings.audio_dup {
             args.push("audio_dup=true".to_string());
         }
     }
     if tunnel_forward {
         args.push("tunnel_forward=true".to_string());
     }
+    args
+}
 
-    let mut cmd = adb.base_command();
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+async fn open_adb_tunnel(
+    adb: &AdbClient,
+    serial: &str,
+    scid: u32,
+    socket_name: &str,
+) -> AppResult<(TunnelKind, Option<TcpListener>)> {
+    let port_count = TUNNEL_PORT_END - TUNNEL_PORT_START + 1;
+    let port_offset = (scid as u16) % port_count;
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AppError::ServerStartFailed(format!("Failed spawning scrcpy-server: {e}")))?;
-
-    let log_task = spawn_server_logger(&mut child);
-
-    let mut handle = ServerHandle {
-        adb: adb.clone(),
-        serial: config.serial.clone(),
-        scid,
-        socket_name: socket_name.clone(),
-        tunnel_kind,
-        tunnel_removed: false,
-        child: Some(child),
-        log_task: Some(log_task),
-    };
-
-    let connect_res = match tunnel_kind {
-        TunnelKind::Reverse => {
-            let listener = reverse_listener.take().expect("listener present for reverse");
-            accept_reverse_sockets(listener, want_video, want_audio, want_control).await
+    // Try `adb reverse` first (lowest setup friction over USB); fall back to `adb forward`.
+    for i in 0..port_count {
+        let port = TUNNEL_PORT_START + ((port_offset + i) % port_count);
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+            if adb.reverse(serial, socket_name, port).await.is_ok() {
+                info!(
+                    "ADB reverse tunnel active on 127.0.0.1:{} (scid={:08x})",
+                    port, scid
+                );
+                return Ok((TunnelKind::Reverse, Some(listener)));
+            }
         }
-        TunnelKind::Forward { local_port } => {
-            connect_forward_sockets(local_port, want_video, want_audio, want_control).await
-        }
-    };
+    }
 
-    // Always clean up ADB port forwarding rules once sockets are opened (or on failure).
+    for i in 0..port_count {
+        let port = TUNNEL_PORT_START + ((port_offset + i) % port_count);
+        if adb.forward(serial, port, socket_name).await.is_ok() {
+            info!(
+                "ADB forward tunnel active on 127.0.0.1:{} (scid={:08x})",
+                port, scid
+            );
+            return Ok((TunnelKind::Forward { local_port: port }, None));
+        }
+    }
+
+    Err(AppError::ServerStartFailed(
+        "Could not open ADB reverse or forward tunnel".into(),
+    ))
+}
+
+async fn cleanup_adb_tunnel(
+    adb: &AdbClient,
+    serial: &str,
+    socket_name: &str,
+    tunnel_kind: TunnelKind,
+) {
     match tunnel_kind {
         TunnelKind::Reverse => {
-            let _ = adb.reverse_remove(&config.serial, &socket_name).await;
+            let _ = adb.reverse_remove(serial, socket_name).await;
         }
         TunnelKind::Forward { local_port } => {
-            let _ = adb.forward_remove(&config.serial, local_port).await;
+            let _ = adb.forward_remove(serial, local_port).await;
         }
     }
-    handle.tunnel_removed = true;
+}
 
-    let (mut video, mut audio, mut control) = match connect_res {
-        Ok(streams) => streams,
-        Err(err) => {
-            handle.shutdown().await;
-            return Err(err);
-        }
-    };
-
-    if let Some(ref ctrl) = control {
-        let _ = ctrl.set_nodelay(true);
+async fn accept_optional_reverse(
+    listener: &TcpListener,
+    want: bool,
+    label: &str,
+) -> AppResult<Option<TcpStream>> {
+    if !want {
+        return Ok(None);
     }
-
-    let mut dev_meta = [0u8; DEVICE_NAME_FIELD_LENGTH];
-    if let Some(first_sock) = video.as_mut().or(audio.as_mut()).or(control.as_mut()) {
-        tokio::time::timeout(Duration::from_secs(6), first_sock.read_exact(&mut dev_meta))
-            .await
-            .map_err(|_| AppError::StreamError("Timed out waiting for device metadata".into()))?
-            .map_err(|e| AppError::StreamError(format!("Failed reading device metadata: {e}")))?;
-    }
-
-    let device_name = decode_device_name(&dev_meta);
-    info!(
-        "Connected to scrcpy-server ({:?}, scid={:08x}) on device '{}'",
-        config.scope, scid, device_name
-    );
-
-    Ok(ServerStreams {
-        device_name,
-        video,
-        audio,
-        control,
-        handle,
-    })
+    let (sock, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .map_err(|_| AppError::ServerStartFailed(format!("Timed out waiting for {label} socket")))??;
+    Ok(Some(sock))
 }
 
 async fn accept_reverse_sockets(
@@ -299,37 +334,9 @@ async fn accept_reverse_sockets(
     want_audio: bool,
     want_control: bool,
 ) -> AppResult<(Option<TcpStream>, Option<TcpStream>, Option<TcpStream>)> {
-    let accept_timeout = Duration::from_secs(10);
-
-    let video = if want_video {
-        let (sock, _) = tokio::time::timeout(accept_timeout, listener.accept())
-            .await
-            .map_err(|_| AppError::ServerStartFailed("Timed out waiting for video socket".into()))??;
-        Some(sock)
-    } else {
-        None
-    };
-
-    let audio = if want_audio {
-        let (sock, _) = tokio::time::timeout(accept_timeout, listener.accept())
-            .await
-            .map_err(|_| AppError::ServerStartFailed("Timed out waiting for audio socket".into()))??;
-        Some(sock)
-    } else {
-        None
-    };
-
-    let control = if want_control {
-        let (sock, _) = tokio::time::timeout(accept_timeout, listener.accept())
-            .await
-            .map_err(|_| {
-                AppError::ServerStartFailed("Timed out waiting for control socket".into())
-            })??;
-        Some(sock)
-    } else {
-        None
-    };
-
+    let video = accept_optional_reverse(&listener, want_video, "video").await?;
+    let audio = accept_optional_reverse(&listener, want_audio, "audio").await?;
+    let control = accept_optional_reverse(&listener, want_control, "control").await?;
     Ok((video, audio, control))
 }
 
@@ -362,6 +369,24 @@ async fn connect_next_forward_socket(local_port: u16, label: &str) -> AppResult<
     .map_err(Into::into)
 }
 
+async fn connect_optional_forward(
+    local_port: u16,
+    want: bool,
+    connected_first: &mut bool,
+    label: &str,
+) -> AppResult<Option<TcpStream>> {
+    if !want {
+        return Ok(None);
+    }
+    let sock = if !*connected_first {
+        *connected_first = true;
+        connect_first_forward_socket(local_port, label).await?
+    } else {
+        connect_next_forward_socket(local_port, label).await?
+    };
+    Ok(Some(sock))
+}
+
 async fn connect_forward_sockets(
     local_port: u16,
     want_video: bool,
@@ -369,37 +394,10 @@ async fn connect_forward_sockets(
     want_control: bool,
 ) -> AppResult<(Option<TcpStream>, Option<TcpStream>, Option<TcpStream>)> {
     let mut connected_first = false;
-
-    let video = if want_video {
-        connected_first = true;
-        Some(connect_first_forward_socket(local_port, "video").await?)
-    } else {
-        None
-    };
-
-    let audio = if want_audio {
-        let sock = if !connected_first {
-            connected_first = true;
-            connect_first_forward_socket(local_port, "audio").await?
-        } else {
-            connect_next_forward_socket(local_port, "audio").await?
-        };
-        Some(sock)
-    } else {
-        None
-    };
-
-    let control = if want_control {
-        let sock = if !connected_first {
-            connect_first_forward_socket(local_port, "control").await?
-        } else {
-            connect_next_forward_socket(local_port, "control").await?
-        };
-        Some(sock)
-    } else {
-        None
-    };
-
+    let video = connect_optional_forward(local_port, want_video, &mut connected_first, "video").await?;
+    let audio = connect_optional_forward(local_port, want_audio, &mut connected_first, "audio").await?;
+    let control =
+        connect_optional_forward(local_port, want_control, &mut connected_first, "control").await?;
     Ok((video, audio, control))
 }
 

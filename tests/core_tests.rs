@@ -21,7 +21,9 @@ use achlys_sync::mirror::protocol::{
     ConfigPacketMerger, ControlMessage, PacketHeader, CODEC_ID_H264, CODEC_ID_H265,
     DEVICE_NAME_FIELD_LENGTH, POINTER_ID_MOUSE, SC_PACKET_FLAG_CONFIG, SC_PACKET_FLAG_KEY_FRAME,
 };
-use achlys_sync::mirror::server::locate_scrcpy_server;
+use achlys_sync::mirror::server::{
+    build_scrcpy_server_args, locate_scrcpy_server, ServerLaunchConfig, StreamScope,
+};
 use achlys_sync::mirror::video::PacketPool;
 use achlys_sync::state::{
     AudioBufferMode, BitrateMode, CaptureOrientationMode, ConnectionPreference, MirrorSettings,
@@ -553,4 +555,52 @@ fn test_yuv_plane_layouts_and_glsl_version() {
     assert!(supports_glsl_140("1.40 - Build 20.19"));
     assert!(!supports_glsl_140("1.20 OpenGL"));
     assert!(!supports_glsl_140("OpenGL ES GLSL 3.00"));
+}
+
+#[test]
+fn test_build_scrcpy_server_args_scopes() {
+    let mut settings = MirrorSettings::default();
+    settings.apply_preset(QualityPreset::Pro120);
+    settings.video_codec = VideoCodecMode::H265;
+    settings.capture_orientation = CaptureOrientationMode::LockLandscape;
+    settings.audio_dup = true;
+    settings.show_touches = true;
+
+    let video_ctrl = build_scrcpy_server_args(
+        &ServerLaunchConfig {
+            serial: "R58N1234ABC".into(),
+            settings: settings.clone(),
+            scope: StreamScope::VideoControlOnly,
+        },
+        0x1234_5678,
+        false,
+    );
+    assert!(video_ctrl.contains(&"scid=12345678".to_string()));
+    assert!(video_ctrl.contains(&"video=true".to_string()));
+    assert!(video_ctrl.contains(&"control=true".to_string()));
+    assert!(video_ctrl.contains(&"audio=false".to_string()));
+    assert!(video_ctrl.contains(&"video_codec=h265".to_string()));
+    assert!(video_ctrl.contains(&"max_fps=120".to_string()));
+    assert!(video_ctrl.contains(&"max_size=1920".to_string()));
+    assert!(video_ctrl.contains(&"capture_orientation=@90".to_string()));
+    assert!(video_ctrl.contains(&"show_touches=true".to_string()));
+    assert!(!video_ctrl.contains(&"tunnel_forward=true".to_string()));
+
+    let audio_only = build_scrcpy_server_args(
+        &ServerLaunchConfig {
+            serial: "192.168.1.42:5555".into(),
+            settings,
+            scope: StreamScope::AudioOnly,
+        },
+        0x0000_abcd,
+        true,
+    );
+    assert!(audio_only.contains(&"scid=0000abcd".to_string()));
+    assert!(audio_only.contains(&"video=false".to_string()));
+    assert!(audio_only.contains(&"control=false".to_string()));
+    assert!(audio_only.contains(&"audio=true".to_string()));
+    assert!(audio_only.contains(&"audio_codec=opus".to_string()));
+    assert!(audio_only.contains(&"audio_dup=true".to_string()));
+    assert!(audio_only.contains(&"tunnel_forward=true".to_string()));
+    assert!(!audio_only.iter().any(|a| a.starts_with("video_codec=")));
 }

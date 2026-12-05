@@ -51,10 +51,7 @@ impl FfmpegOpusDecoder {
             )
         };
         if ptr.is_null() {
-            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            return Err(AppError::AudioError(msg));
+            return Err(AppError::AudioError(c_err_to_string(&err_buf)));
         }
         Ok(Self { ptr })
     }
@@ -74,10 +71,7 @@ impl FfmpegOpusDecoder {
             )
         };
         if frames < 0 {
-            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            return Err(AppError::AudioError(msg));
+            return Err(AppError::AudioError(c_err_to_string(&err_buf)));
         }
         Ok(frames as usize)
     }
@@ -92,19 +86,22 @@ impl Drop for FfmpegOpusDecoder {
     }
 }
 
+pub struct AudioStreamConfig {
+    pub volume_bits: Arc<AtomicU32>,
+    pub muted: Arc<AtomicBool>,
+    pub preferred_output_device: Option<String>,
+    pub buffer_mode: AudioBufferMode,
+}
+
 pub struct AudioPipeline;
 
 impl AudioPipeline {
     /// Runs the isolated audio reception, Opus decoding, and CPAL playback task.
     /// Any device-side audio refusal or codec limitation is reported gracefully via `on_status`
     /// without interrupting the video pipeline.
-    #[allow(clippy::too_many_arguments)]
     pub async fn run(
         mut stream: TcpStream,
-        volume_bits: Arc<AtomicU32>,
-        muted: Arc<AtomicBool>,
-        preferred_output_device: Option<String>,
-        buffer_mode: AudioBufferMode,
+        config: AudioStreamConfig,
         mut cancel_rx: watch::Receiver<bool>,
         mut on_status: impl FnMut(bool, Option<String>) + Send + 'static,
     ) {
@@ -117,34 +114,17 @@ impl AudioPipeline {
             return;
         }
 
-        let codec_id = u32::from_be_bytes(codec_buf);
-        if codec_id == 0 {
-            warn!("Android device disabled audio forwarding (unsupported Android version or app policy)");
-            on_status(
-                false,
-                Some("Audio disabled by device (Android 11+ or app policy required)".into()),
-            );
-            return;
-        }
-        if codec_id == 1 {
-            warn!("Android audio encoder configuration failed");
-            on_status(false, Some("Audio capture failed on Android device".into()));
-            return;
-        }
-        if codec_id != CODEC_ID_OPUS {
-            warn!("Unsupported audio codec 0x{:08x}", codec_id);
-            on_status(
-                false,
-                Some(format!("Unsupported audio codec 0x{codec_id:08x}")),
-            );
+        if let Some(reason) = validate_audio_codec(u32::from_be_bytes(codec_buf)) {
+            warn!("Audio stream unavailable: {}", reason);
+            on_status(false, Some(reason));
             return;
         }
 
         let (mut player, sample_rate) = match AudioPlayer::start(
-            volume_bits,
-            muted,
-            preferred_output_device.as_deref(),
-            buffer_mode,
+            config.volume_bits,
+            config.muted,
+            config.preferred_output_device.as_deref(),
+            config.buffer_mode,
         ) {
             Ok(res) => res,
             Err(err) => {
@@ -222,6 +202,21 @@ impl AudioPipeline {
 
         on_status(false, None);
     }
+}
+
+fn validate_audio_codec(codec_id: u32) -> Option<String> {
+    match codec_id {
+        CODEC_ID_OPUS => None,
+        0 => Some("Audio disabled by device (Android 11+ or app policy required)".into()),
+        1 => Some("Audio capture failed on Android device".into()),
+        other => Some(format!("Unsupported audio codec 0x{other:08x}")),
+    }
+}
+
+fn c_err_to_string(buf: &[c_char]) -> String {
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 async fn read_exact_or_cancel(

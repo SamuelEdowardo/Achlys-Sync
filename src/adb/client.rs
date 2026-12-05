@@ -13,7 +13,7 @@ use crate::state::{AppError, AppResult, ConnectionPreference};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -169,11 +169,7 @@ impl AdbClient {
 
     pub async fn devices(&self) -> AppResult<Vec<AdbDeviceEntry>> {
         let out = self.run_args(&["devices", "-l"], ADB_CMD_TIMEOUT).await?;
-        let bt_set = self
-            .bt_pan_serials
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let bt_set = lock_unpoison(&self.bt_pan_serials).clone();
         Ok(parse_adb_devices_with_bt_pan(&out, &bt_set))
     }
 
@@ -195,6 +191,13 @@ impl AdbClient {
         Ok(out.trim().to_string())
     }
 
+    async fn getprop_non_empty(&self, serial: &str, key: &str) -> Option<String> {
+        self.getprop(serial, key)
+            .await
+            .ok()
+            .filter(|v| !v.is_empty())
+    }
+
     pub async fn measure_rtt_ms(&self, serial: &str) -> Option<f32> {
         if validate_serial(serial).is_err() {
             return None;
@@ -206,48 +209,45 @@ impl AdbClient {
             .is_ok()
         {
             let ms = start.elapsed().as_secs_f32() * 1000.0;
-            let mut rtts = self.rtt_cache.lock().unwrap_or_else(|e| e.into_inner());
-            rtts.insert(serial.to_string(), ms);
+            lock_unpoison(&self.rtt_cache).insert(serial.to_string(), ms);
             Some(ms)
         } else {
             None
         }
     }
 
+    async fn resolve_link_rtt(&self, serial: Option<&str>, measure: bool) -> Option<f32> {
+        let target = serial?;
+        if measure {
+            self.measure_rtt_ms(target).await
+        } else {
+            lock_unpoison(&self.rtt_cache).get(target).copied()
+        }
+    }
+
     async fn fetch_and_cache_props(&self, entry: &AdbDeviceEntry) -> AppResult<CachedDeviceProps> {
-        if let Some(cached) = self
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&entry.serial)
-            .cloned()
-        {
+        if let Some(cached) = lock_unpoison(&self.cache).get(&entry.serial).cloned() {
             return Ok(cached);
         }
 
         validate_serial(&entry.serial)?;
         let hardware_serial = self
-            .getprop(&entry.serial, "ro.serialno")
+            .getprop_non_empty(&entry.serial, "ro.serialno")
             .await
-            .ok()
-            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| entry.serial.clone());
 
-        let model = match self.getprop(&entry.serial, "ro.product.model").await {
-            Ok(v) if !v.is_empty() => v,
-            _ => entry.model.clone().unwrap_or_else(|| "Android Device".into()),
-        };
+        let model = self
+            .getprop_non_empty(&entry.serial, "ro.product.model")
+            .await
+            .or_else(|| entry.model.clone())
+            .unwrap_or_else(|| "Android Device".into());
 
         let market = self
-            .getprop(&entry.serial, "ro.product.marketname")
-            .await
-            .ok()
-            .filter(|v| !v.is_empty());
+            .getprop_non_empty(&entry.serial, "ro.product.marketname")
+            .await;
         let manufacturer = self
-            .getprop(&entry.serial, "ro.product.manufacturer")
-            .await
-            .ok()
-            .filter(|v| !v.is_empty());
+            .getprop_non_empty(&entry.serial, "ro.product.manufacturer")
+            .await;
 
         let name = market.unwrap_or_else(|| match manufacturer {
             Some(m) if !model.to_lowercase().starts_with(&m.to_lowercase()) => {
@@ -257,10 +257,8 @@ impl AdbClient {
         });
 
         let android_version = self
-            .getprop(&entry.serial, "ro.build.version.release")
+            .getprop_non_empty(&entry.serial, "ro.build.version.release")
             .await
-            .ok()
-            .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "Unknown".into());
 
         let resolution = self
@@ -276,10 +274,7 @@ impl AdbClient {
             android_version,
             resolution,
         };
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(entry.serial.clone(), props.clone());
+        lock_unpoison(&self.cache).insert(entry.serial.clone(), props.clone());
 
         Ok(props)
     }
@@ -316,141 +311,41 @@ impl AdbClient {
         include_mdns_and_bt: bool,
         measure_rtt: bool,
     ) -> AppResult<DiscoverySnapshot> {
-        let (devices_res, mdns_pair, bt_pair) = if include_mdns_and_bt {
-            let bt_fut = tokio::task::spawn_blocking(query_windows_bluetooth_devices);
-            let (d, m, b) = tokio::join!(self.devices(), self.mdns_services(), bt_fut);
-            (d, m, b.unwrap_or((false, Vec::new())))
-        } else {
-            (self.devices().await, (true, Vec::new()), (false, Vec::new()))
-        };
+        let (devices_res, (mdns_available, raw_mdns), (bluetooth_has_radio, bluetooth_devices)) =
+            if include_mdns_and_bt {
+                let bt_fut = tokio::task::spawn_blocking(query_windows_bluetooth_devices);
+                let (d, m, b) = tokio::join!(self.devices(), self.mdns_services(), bt_fut);
+                (d, m, b.unwrap_or((false, Vec::new())))
+            } else {
+                (self.devices().await, (true, Vec::new()), (false, Vec::new()))
+            };
 
         let entries = devices_res?;
-        let (mdns_available, raw_mdns) = mdns_pair;
-        let (bluetooth_has_radio, bluetooth_devices) = bt_pair;
+        self.prune_disconnected_caches(&entries);
 
-        // Prune disconnected serials from caches so stale device metadata never lingers.
-        {
-            let active_set: HashSet<&str> = entries.iter().map(|e| e.serial.as_str()).collect();
-            self.cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|k, _| active_set.contains(k.as_str()));
-            self.rtt_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|k, _| active_set.contains(k.as_str()));
-        }
+        let unauthorized_serial =
+            find_first_auth_serial(&entries, pref, DeviceAuthState::Unauthorized);
+        let offline_serial = find_first_auth_serial(&entries, pref, DeviceAuthState::Offline);
 
-        let filtered: Vec<AdbDeviceEntry> = entries
-            .iter()
-            .filter(|e| matches_preference(e, pref))
-            .cloned()
-            .collect();
-
-        let unauthorized_serial = filtered
-            .iter()
-            .find(|e| e.state == DeviceAuthState::Unauthorized)
-            .map(|e| e.serial.clone());
-
-        let offline_serial = filtered
-            .iter()
-            .find(|e| e.state == DeviceAuthState::Offline)
-            .map(|e| e.serial.clone());
-
-        let mut entries_with_hw = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            if entry.state == DeviceAuthState::Authorized {
-                let hw = self
-                    .fetch_and_cache_props(entry)
-                    .await
-                    .ok()
-                    .map(|p| p.hardware_serial);
-                entries_with_hw.push((entry.clone(), hw));
-            } else {
-                entries_with_hw.push((entry.clone(), None));
-            }
-        }
-
+        let entries_with_hw = self.attach_hardware_serials(&entries).await;
         let mut logical_devices = group_logical_devices(&entries_with_hw, pref);
 
-        // Attach cached or freshly measured RTT telemetry per transport link.
         for grp in &mut logical_devices {
-            if let Some(ref u) = grp.usb_serial {
-                grp.usb_rtt_ms = if measure_rtt {
-                    self.measure_rtt_ms(u).await
-                } else {
-                    self.rtt_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(u)
-                        .copied()
-                };
-            }
-            if let Some(ref w) = grp.wifi_serial {
-                grp.wifi_rtt_ms = if measure_rtt {
-                    self.measure_rtt_ms(w).await
-                } else {
-                    self.rtt_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(w)
-                        .copied()
-                };
-            }
-            if let Some(ref b) = grp.bt_pan_serial {
-                grp.bt_pan_rtt_ms = if measure_rtt {
-                    self.measure_rtt_ms(b).await
-                } else {
-                    self.rtt_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(b)
-                        .copied()
-                };
-            }
+            grp.usb_rtt_ms = self.resolve_link_rtt(grp.usb_serial.as_deref(), measure_rtt).await;
+            grp.wifi_rtt_ms = self.resolve_link_rtt(grp.wifi_serial.as_deref(), measure_rtt).await;
+            grp.bt_pan_rtt_ms = self.resolve_link_rtt(grp.bt_pan_serial.as_deref(), measure_rtt).await;
         }
 
-        let selected_group = if let Some(wanted) = preferred_hardware_serial {
-            logical_devices
-                .iter()
-                .find(|g| g.contains_serial(wanted))
-                .or_else(|| pick_default_group(&logical_devices, transport_priority))
-        } else {
-            pick_default_group(&logical_devices, transport_priority)
-        };
+        let active_device = self
+            .resolve_active_device(
+                &entries,
+                &logical_devices,
+                transport_priority,
+                preferred_hardware_serial,
+            )
+            .await;
 
-        let active_device = if let Some(group) = selected_group {
-            if let Some((active_serial, _)) = group.select_transport(transport_priority) {
-                if let Some(entry) = entries.iter().find(|e| e.serial == active_serial) {
-                    match self.get_device_info(entry, group).await {
-                        Ok(info) => Some(info),
-                        Err(err) => {
-                            warn!("Failed reading device info for {}: {}", entry.serial, err);
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let mdns_services = raw_mdns
-            .into_iter()
-            .filter(|svc| {
-                if svc.kind == MdnsServiceKind::TlsPairing {
-                    return true;
-                }
-                !entries.iter().any(|e| {
-                    e.state == DeviceAuthState::Authorized
-                        && (e.serial == svc.endpoint || e.serial.starts_with(&svc.service_name))
-                })
-            })
-            .collect();
+        let mdns_services = filter_visible_mdns(raw_mdns, &entries);
 
         Ok(DiscoverySnapshot {
             extra_device_count: logical_devices.len().saturating_sub(1),
@@ -464,6 +359,54 @@ impl AdbClient {
             unauthorized_serial,
             offline_serial,
         })
+    }
+
+    fn prune_disconnected_caches(&self, entries: &[AdbDeviceEntry]) {
+        // Prune disconnected serials from caches so stale device metadata never lingers.
+        let active_set: HashSet<&str> = entries.iter().map(|e| e.serial.as_str()).collect();
+        lock_unpoison(&self.cache).retain(|k, _| active_set.contains(k.as_str()));
+        lock_unpoison(&self.rtt_cache).retain(|k, _| active_set.contains(k.as_str()));
+    }
+
+    async fn attach_hardware_serials(
+        &self,
+        entries: &[AdbDeviceEntry],
+    ) -> Vec<(AdbDeviceEntry, Option<String>)> {
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let hw = if entry.state == DeviceAuthState::Authorized {
+                self.fetch_and_cache_props(entry)
+                    .await
+                    .ok()
+                    .map(|p| p.hardware_serial)
+            } else {
+                None
+            };
+            out.push((entry.clone(), hw));
+        }
+        out
+    }
+
+    async fn resolve_active_device(
+        &self,
+        entries: &[AdbDeviceEntry],
+        logical_devices: &[LogicalDeviceGroup],
+        transport_priority: PreferredTransport,
+        preferred_hardware_serial: Option<&str>,
+    ) -> Option<AndroidDeviceInfo> {
+        let group = preferred_hardware_serial
+            .and_then(|wanted| logical_devices.iter().find(|g| g.contains_serial(wanted)))
+            .or_else(|| pick_default_group(logical_devices, transport_priority))?;
+
+        let (active_serial, _) = group.select_transport(transport_priority)?;
+        let entry = entries.iter().find(|e| e.serial == active_serial)?;
+        match self.get_device_info(entry, group).await {
+            Ok(info) => Some(info),
+            Err(err) => {
+                warn!("Failed reading device info for {}: {}", entry.serial, err);
+                None
+            }
+        }
     }
 
     pub async fn detect_device_wifi_ip(&self, usb_serial: &str) -> AppResult<String> {
@@ -527,16 +470,8 @@ impl AdbClient {
             .as_ref()
             .map(|ip| format!("{ip}:{DEFAULT_ADB_TCPIP_PORT}"));
 
-        let wifi_already = wifi_target.as_ref().is_some_and(|t| {
-            existing
-                .iter()
-                .any(|d| d.serial == *t && d.state == DeviceAuthState::Authorized)
-        });
-        let bt_already = bt_pan_target.as_ref().is_some_and(|t| {
-            existing
-                .iter()
-                .any(|d| d.serial == *t && d.state == DeviceAuthState::Authorized)
-        });
+        let wifi_already = is_authorized_serial(&existing, wifi_target.as_deref());
+        let bt_already = is_authorized_serial(&existing, bt_pan_target.as_deref());
 
         let need_tcpip = (wifi_ip.is_some() && !wifi_already) || (bt_pan_ip.is_some() && !bt_already);
         if need_tcpip {
@@ -572,10 +507,7 @@ impl AdbClient {
         }
 
         if let Some(ref bt_serial) = connected_bt {
-            self.bt_pan_serials
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(bt_serial.clone());
+            lock_unpoison(&self.bt_pan_serials).insert(bt_serial.clone());
         }
 
         if connected_wifi.is_none() && connected_bt.is_none() {
@@ -586,14 +518,8 @@ impl AdbClient {
             }));
         }
 
-        let wifi_rtt_ms = match &connected_wifi {
-            Some(s) => self.measure_rtt_ms(s).await,
-            None => None,
-        };
-        let bt_pan_rtt_ms = match &connected_bt {
-            Some(s) => self.measure_rtt_ms(s).await,
-            None => None,
-        };
+        let wifi_rtt_ms = self.resolve_link_rtt(connected_wifi.as_deref(), true).await;
+        let bt_pan_rtt_ms = self.resolve_link_rtt(connected_bt.as_deref(), true).await;
 
         Ok(HybridProvisionReport {
             wifi_target: connected_wifi,
@@ -704,10 +630,7 @@ impl AdbClient {
     pub async fn disconnect(&self, target: &str) -> AppResult<()> {
         validate_serial(target)?;
         let _ = self.run_args(&["disconnect", target], ADB_CMD_TIMEOUT).await?;
-        self.bt_pan_serials
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(target);
+        lock_unpoison(&self.bt_pan_serials).remove(target);
         Ok(())
     }
 
@@ -845,4 +768,45 @@ pub fn find_resource_path(relative: &str) -> Option<PathBuf> {
 
 fn find_bundled_adb() -> Option<PathBuf> {
     find_resource_path("adb/adb.exe")
+}
+
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_authorized_serial(entries: &[AdbDeviceEntry], target: Option<&str>) -> bool {
+    target.is_some_and(|t| {
+        entries
+            .iter()
+            .any(|d| d.serial == t && d.state == DeviceAuthState::Authorized)
+    })
+}
+
+fn find_first_auth_serial(
+    entries: &[AdbDeviceEntry],
+    pref: ConnectionPreference,
+    state: DeviceAuthState,
+) -> Option<String> {
+    entries
+        .iter()
+        .find(|e| matches_preference(e, pref) && e.state == state)
+        .map(|e| e.serial.clone())
+}
+
+fn filter_visible_mdns(
+    raw_mdns: Vec<MdnsAdbService>,
+    entries: &[AdbDeviceEntry],
+) -> Vec<MdnsAdbService> {
+    raw_mdns
+        .into_iter()
+        .filter(|svc| {
+            if svc.kind == MdnsServiceKind::TlsPairing {
+                return true;
+            }
+            !entries.iter().any(|e| {
+                e.state == DeviceAuthState::Authorized
+                    && (e.serial == svc.endpoint || e.serial.starts_with(&svc.service_name))
+            })
+        })
+        .collect()
 }

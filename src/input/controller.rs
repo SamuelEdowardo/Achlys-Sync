@@ -138,24 +138,9 @@ impl InputController {
 
     pub fn set_input_locked(&mut self, locked: bool) {
         if locked && !self.input_locked && self.primary_down {
-            let (ax, ay) = self.last_android_pos.unwrap_or((0, 0));
-            let (sw, sh) = self.last_screen_size;
-            let pointer_id = if self.touch_simulation {
-                POINTER_ID_GENERIC_FINGER
-            } else {
-                POINTER_ID_MOUSE
-            };
-            self.send(ControlMessage::InjectTouch {
-                action: motion_action::UP,
-                pointer_id,
-                x: ax,
-                y: ay,
-                screen_width: sw,
-                screen_height: sh,
-                pressure: 0.0,
-                action_button: 0,
-                buttons: 0,
-            });
+            let pos = self.last_android_pos.unwrap_or((0, 0));
+            let pointer_id = self.active_pointer_id();
+            self.send_touch(motion_action::UP, pointer_id, pos, 0.0, (0, 0));
             self.primary_down = false;
         }
         self.input_locked = locked;
@@ -234,6 +219,44 @@ impl InputController {
         });
     }
 
+    fn active_pointer_id(&self) -> u64 {
+        if self.touch_simulation {
+            POINTER_ID_GENERIC_FINGER
+        } else {
+            POINTER_ID_MOUSE
+        }
+    }
+
+    fn pointer_button_mask(&self) -> u32 {
+        if self.touch_simulation {
+            0
+        } else {
+            motion_buttons::PRIMARY
+        }
+    }
+
+    fn send_touch(
+        &self,
+        action: u8,
+        pointer_id: u64,
+        pos: (i32, i32),
+        pressure: f32,
+        buttons: (u32, u32),
+    ) {
+        let (screen_width, screen_height) = self.last_screen_size;
+        self.send(ControlMessage::InjectTouch {
+            action,
+            pointer_id,
+            x: pos.0,
+            y: pos.1,
+            screen_width,
+            screen_height,
+            pressure,
+            action_button: buttons.0,
+            buttons: buttons.1,
+        });
+    }
+
     /// Processes egui viewer pointer and keyboard events and enqueues Android control messages.
     pub fn handle_viewer_input(
         &mut self,
@@ -254,164 +277,135 @@ impl InputController {
             return;
         }
 
-        let pointer_id = if self.touch_simulation {
-            POINTER_ID_GENERIC_FINGER
-        } else {
-            POINTER_ID_MOUSE
-        };
-
-        let pointer_pos = ui.input(|i| i.pointer.latest_pos());
-        let mapped = pointer_pos.and_then(|p| {
+        let mapped = ui.input(|i| i.pointer.latest_pos()).and_then(|p| {
             map_viewer_to_android(p.x, p.y, content_rect, android_w, android_h)
         });
 
+        self.handle_pointer_input(ui, response, mapped);
+        self.handle_scroll_input(ui, response, mapped);
+        if response.has_focus() {
+            self.handle_keyboard_input(ui);
+        }
+    }
+
+    fn handle_pointer_input(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        mapped: Option<(i32, i32)>,
+    ) {
         // Handle right click as Back action when hovering the viewer.
-        let right_clicked = response.secondary_clicked();
-        if right_clicked {
+        if response.secondary_clicked() {
             self.trigger_nav(NavAction::Back);
         }
 
+        let pointer_id = self.active_pointer_id();
+        let btn_mask = self.pointer_button_mask();
         let primary_is_down = ui.input(|i| i.pointer.primary_down());
-        let primary_pressed = response.is_pointer_button_down_on()
-            && ui.input(|i| i.pointer.primary_pressed());
+        let primary_pressed =
+            response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
 
         if primary_pressed {
             response.request_focus();
-            if let Some((ax, ay)) = mapped {
+            if let Some(pos) = mapped {
                 self.primary_down = true;
-                self.last_android_pos = Some((ax, ay));
-                self.send(ControlMessage::InjectTouch {
-                    action: motion_action::DOWN,
+                self.last_android_pos = Some(pos);
+                self.send_touch(
+                    motion_action::DOWN,
                     pointer_id,
-                    x: ax,
-                    y: ay,
-                    screen_width: sw,
-                    screen_height: sh,
-                    pressure: 1.0,
-                    action_button: if self.touch_simulation {
-                        0
-                    } else {
-                        motion_buttons::PRIMARY
-                    },
-                    buttons: if self.touch_simulation {
-                        0
-                    } else {
-                        motion_buttons::PRIMARY
-                    },
-                });
+                    pos,
+                    1.0,
+                    (btn_mask, btn_mask),
+                );
             }
         } else if self.primary_down && primary_is_down {
-            if let Some((ax, ay)) = mapped {
-                if self.last_android_pos != Some((ax, ay)) {
-                    self.last_android_pos = Some((ax, ay));
-                    self.send(ControlMessage::InjectTouch {
-                        action: motion_action::MOVE,
-                        pointer_id,
-                        x: ax,
-                        y: ay,
-                        screen_width: sw,
-                        screen_height: sh,
-                        pressure: 1.0,
-                        action_button: 0,
-                        buttons: if self.touch_simulation {
-                            0
-                        } else {
-                            motion_buttons::PRIMARY
-                        },
-                    });
+            if let Some(pos) = mapped {
+                if self.last_android_pos != Some(pos) {
+                    self.last_android_pos = Some(pos);
+                    self.send_touch(motion_action::MOVE, pointer_id, pos, 1.0, (0, btn_mask));
                 }
             }
         } else if self.primary_down && !primary_is_down {
             self.primary_down = false;
-            let (ax, ay) = mapped.or(self.last_android_pos).unwrap_or((0, 0));
-            self.send(ControlMessage::InjectTouch {
-                action: motion_action::UP,
-                pointer_id,
-                x: ax,
-                y: ay,
-                screen_width: sw,
-                screen_height: sh,
-                pressure: 0.0,
-                action_button: if self.touch_simulation {
-                    0
-                } else {
-                    motion_buttons::PRIMARY
-                },
-                buttons: 0,
-            });
+            let pos = mapped.or(self.last_android_pos).unwrap_or((0, 0));
+            self.send_touch(motion_action::UP, pointer_id, pos, 0.0, (btn_mask, 0));
         } else if !self.touch_simulation && response.hovered() {
-            if let Some((ax, ay)) = mapped {
-                if self.last_android_pos != Some((ax, ay)) {
-                    self.last_android_pos = Some((ax, ay));
-                    self.send(ControlMessage::InjectTouch {
-                        action: motion_action::HOVER_MOVE,
-                        pointer_id: POINTER_ID_MOUSE,
-                        x: ax,
-                        y: ay,
-                        screen_width: sw,
-                        screen_height: sh,
-                        pressure: 0.0,
-                        action_button: 0,
-                        buttons: 0,
-                    });
+            if let Some(pos) = mapped {
+                if self.last_android_pos != Some(pos) {
+                    self.last_android_pos = Some(pos);
+                    self.send_touch(
+                        motion_action::HOVER_MOVE,
+                        POINTER_ID_MOUSE,
+                        pos,
+                        0.0,
+                        (0, 0),
+                    );
                 }
             }
         }
 
         self.secondary_down = ui.input(|i| i.pointer.secondary_down());
+    }
 
-        if response.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta);
-            if scroll.x.abs() > 0.01 || scroll.y.abs() > 0.01 {
-                if let Some((ax, ay)) = mapped {
-                    let h = (scroll.x / 40.0).clamp(-16.0, 16.0);
-                    let v = (scroll.y / 40.0).clamp(-16.0, 16.0);
-                    self.send(ControlMessage::InjectScroll {
-                        x: ax,
-                        y: ay,
-                        screen_width: sw,
-                        screen_height: sh,
-                        hscroll: h,
-                        vscroll: v,
-                        buttons: 0,
-                    });
-                }
-            }
+    fn handle_scroll_input(
+        &self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        mapped: Option<(i32, i32)>,
+    ) {
+        if !response.hovered() {
+            return;
         }
+        let scroll = ui.input(|i| i.smooth_scroll_delta);
+        if scroll.x.abs() <= 0.01 && scroll.y.abs() <= 0.01 {
+            return;
+        }
+        if let Some((ax, ay)) = mapped {
+            let (sw, sh) = self.last_screen_size;
+            self.send(ControlMessage::InjectScroll {
+                x: ax,
+                y: ay,
+                screen_width: sw,
+                screen_height: sh,
+                hscroll: (scroll.x / 40.0).clamp(-16.0, 16.0),
+                vscroll: (scroll.y / 40.0).clamp(-16.0, 16.0),
+                buttons: 0,
+            });
+        }
+    }
 
-        if response.has_focus() {
-            let events = ui.input(|i| i.events.clone());
-            for ev in events {
-                match ev {
-                    egui::Event::Text(text) => {
-                        if !text.is_empty() && !text.chars().all(|c| c.is_control()) {
-                            self.send(ControlMessage::InjectText { text });
-                        }
+    fn handle_keyboard_input(&self, ui: &egui::Ui) {
+        let events = ui.input(|i| i.events.clone());
+        for ev in events {
+            match ev {
+                egui::Event::Text(text) => {
+                    if !text.is_empty() && !text.chars().all(|c| c.is_control()) {
+                        self.send(ControlMessage::InjectText { text });
                     }
-                    egui::Event::Key {
-                        key,
-                        pressed,
-                        repeat,
-                        modifiers,
-                        ..
-                    } => {
-                        // Send keycode for non-character/control keys or when modifiers (Ctrl/Alt) are held.
-                        if let Some(android_key) = map_egui_key_to_android(key, modifiers) {
-                            let metastate = map_egui_modifiers_to_android(modifiers);
-                            self.send(ControlMessage::InjectKeycode {
-                                action: if pressed {
-                                    key_action::DOWN
-                                } else {
-                                    key_action::UP
-                                },
-                                keycode: android_key,
-                                repeat: u32::from(repeat),
-                                metastate,
-                            });
-                        }
-                    }
-                    _ => {}
                 }
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    repeat,
+                    modifiers,
+                    ..
+                } => {
+                    // Send keycode for non-character/control keys or when modifiers (Ctrl/Alt) are held.
+                    if let Some(android_key) = map_egui_key_to_android(key, modifiers) {
+                        let metastate = map_egui_modifiers_to_android(modifiers);
+                        self.send(ControlMessage::InjectKeycode {
+                            action: if pressed {
+                                key_action::DOWN
+                            } else {
+                                key_action::UP
+                            },
+                            keycode: android_key,
+                            repeat: u32::from(repeat),
+                            metastate,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
     }

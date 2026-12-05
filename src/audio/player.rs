@@ -42,33 +42,7 @@ impl AudioPlayer {
         buffer_mode: AudioBufferMode,
     ) -> AppResult<(Self, u32)> {
         let host = cpal::default_host();
-        let selected_name = preferred_device.map(str::trim).filter(|s| !s.is_empty());
-
-        let device = if let Some(target_name) = selected_name {
-            let matched = host
-                .output_devices()
-                .ok()
-                .and_then(|mut list| {
-                    list.find(|d| {
-                        d.description()
-                            .is_ok_and(|desc| desc.name().trim() == target_name)
-                    })
-                });
-            match matched {
-                Some(d) => d,
-                None => {
-                    warn!(
-                        "Selected audio output '{}' is unavailable; falling back to Windows default output",
-                        target_name
-                    );
-                    host.default_output_device()
-                        .ok_or_else(|| AppError::AudioError("No Windows audio output device found".into()))?
-                }
-            }
-        } else {
-            host.default_output_device()
-                .ok_or_else(|| AppError::AudioError("No Windows audio output device found".into()))?
-        };
+        let device = select_output_device(&host, preferred_device)?;
 
         let default_cfg = device
             .default_output_config()
@@ -134,6 +108,27 @@ impl AudioPlayer {
         // Drop excess if ring buffer is full rather than blocking or growing latency.
         let _ = self.producer.push_slice(interleaved_stereo);
     }
+}
+
+fn select_output_device(host: &cpal::Host, preferred_device: Option<&str>) -> AppResult<cpal::Device> {
+    if let Some(target_name) = preferred_device.map(str::trim).filter(|s| !s.is_empty()) {
+        let matched = host.output_devices().ok().and_then(|mut list| {
+            list.find(|d| {
+                d.description()
+                    .is_ok_and(|desc| desc.name().trim() == target_name)
+            })
+        });
+        if let Some(dev) = matched {
+            return Ok(dev);
+        }
+        warn!(
+            "Selected audio output '{}' is unavailable; falling back to Windows default output",
+            target_name
+        );
+    }
+
+    host.default_output_device()
+        .ok_or_else(|| AppError::AudioError("No Windows audio output device found".into()))
 }
 
 fn build_for_format(

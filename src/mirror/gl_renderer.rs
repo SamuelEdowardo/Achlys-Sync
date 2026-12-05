@@ -268,13 +268,15 @@ impl GlResources {
         let y_bytes = frame.y_plane();
         upload_plane_2d(
             gl,
-            self.tex_y,
-            w as i32,
-            h as i32,
-            single_internal,
-            single_fmt,
-            y_bytes,
-            realloc,
+            PlaneUpload {
+                tex: self.tex_y,
+                width: w as i32,
+                height: h as i32,
+                internal_format: single_internal,
+                format: single_fmt,
+                bytes: y_bytes,
+                realloc,
+            },
         );
 
         let (c0, c1_opt) = frame.chroma_planes();
@@ -282,36 +284,42 @@ impl GlResources {
             PixelLayout::Nv12 => {
                 upload_plane_2d(
                     gl,
-                    self.tex_u_or_uv,
-                    cw as i32,
-                    ch as i32,
-                    dual_internal,
-                    dual_fmt,
-                    c0,
-                    realloc,
+                    PlaneUpload {
+                        tex: self.tex_u_or_uv,
+                        width: cw as i32,
+                        height: ch as i32,
+                        internal_format: dual_internal,
+                        format: dual_fmt,
+                        bytes: c0,
+                        realloc,
+                    },
                 );
             }
             PixelLayout::I420 => {
                 upload_plane_2d(
                     gl,
-                    self.tex_u_or_uv,
-                    cw as i32,
-                    ch as i32,
-                    single_internal,
-                    single_fmt,
-                    c0,
-                    realloc,
+                    PlaneUpload {
+                        tex: self.tex_u_or_uv,
+                        width: cw as i32,
+                        height: ch as i32,
+                        internal_format: single_internal,
+                        format: single_fmt,
+                        bytes: c0,
+                        realloc,
+                    },
                 );
                 if let Some(v_bytes) = c1_opt {
                     upload_plane_2d(
                         gl,
-                        self.tex_v,
-                        cw as i32,
-                        ch as i32,
-                        single_internal,
-                        single_fmt,
-                        v_bytes,
-                        realloc,
+                        PlaneUpload {
+                            tex: self.tex_v,
+                            width: cw as i32,
+                            height: ch as i32,
+                            internal_format: single_internal,
+                            format: single_fmt,
+                            bytes: v_bytes,
+                            realloc,
+                        },
                     );
                 }
             }
@@ -445,14 +453,10 @@ impl GlYuvVideoView {
             (old_p, old_r)
         };
         if let Some(prev) = old_pending {
-            if let Ok(raw) = Arc::try_unwrap(prev) {
-                slot.return_spare(raw.data);
-            }
+            return_buffer_to_slot(prev, slot);
         }
         if let Some(prev) = old_retired {
-            if let Ok(raw) = Arc::try_unwrap(prev) {
-                slot.return_spare(raw.data);
-            }
+            return_buffer_to_slot(prev, slot);
         }
     }
 
@@ -462,9 +466,7 @@ impl GlYuvVideoView {
             guard.retired_frame.take()
         };
         if let Some(prev) = ret {
-            if let Ok(raw) = Arc::try_unwrap(prev) {
-                slot.return_spare(raw.data);
-            }
+            return_buffer_to_slot(prev, slot);
         }
     }
 
@@ -516,9 +518,7 @@ impl GlYuvVideoView {
                     }
                 }
                 if let Some(rel) = released {
-                    if let Ok(raw) = Arc::try_unwrap(rel) {
-                        slot.return_spare(raw.data);
-                    }
+                    return_buffer_to_slot(rel, &slot);
                 }
             })),
         }
@@ -591,33 +591,45 @@ unsafe fn create_video_texture(gl: &glow::Context) -> Result<glow::Texture, Stri
     Ok(tex)
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn upload_plane_2d(
-    gl: &glow::Context,
+fn return_buffer_to_slot(frame: Arc<VideoFrameBuffer>, slot: &LatestFrameSlot) {
+    if let Ok(raw) = Arc::try_unwrap(frame) {
+        slot.return_spare(raw.data);
+    }
+}
+
+struct PlaneUpload<'a> {
     tex: glow::Texture,
     width: i32,
     height: i32,
     internal_format: i32,
     format: u32,
-    bytes: &[u8],
+    bytes: &'a [u8],
     realloc: bool,
-) {
-    let expected = width as usize * height as usize * if format == glow::RG || format == glow::LUMINANCE_ALPHA { 2 } else { 1 };
-    if bytes.len() < expected {
+}
+
+unsafe fn upload_plane_2d(gl: &glow::Context, plane: PlaneUpload<'_>) {
+    let bytes_per_texel =
+        if plane.format == glow::RG || plane.format == glow::LUMINANCE_ALPHA {
+            2
+        } else {
+            1
+        };
+    let expected = plane.width as usize * plane.height as usize * bytes_per_texel;
+    if plane.bytes.len() < expected {
         return;
     }
-    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-    if realloc {
+    gl.bind_texture(glow::TEXTURE_2D, Some(plane.tex));
+    if plane.realloc {
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
-            internal_format,
-            width,
-            height,
+            plane.internal_format,
+            plane.width,
+            plane.height,
             0,
-            format,
+            plane.format,
             glow::UNSIGNED_BYTE,
-            glow::PixelUnpackData::Slice(Some(&bytes[..expected])),
+            glow::PixelUnpackData::Slice(Some(&plane.bytes[..expected])),
         );
     } else {
         gl.tex_sub_image_2d(
@@ -625,11 +637,11 @@ unsafe fn upload_plane_2d(
             0,
             0,
             0,
-            width,
-            height,
-            format,
+            plane.width,
+            plane.height,
+            plane.format,
             glow::UNSIGNED_BYTE,
-            glow::PixelUnpackData::Slice(Some(&bytes[..expected])),
+            glow::PixelUnpackData::Slice(Some(&plane.bytes[..expected])),
         );
     }
 }

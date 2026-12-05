@@ -3,9 +3,13 @@ use std::path::{Path, PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=src/mirror/ffmpeg_bridge.c");
     println!("cargo:rerun-if-changed=src/adb/bt_bridge.c");
+    println!("cargo:rerun-if-changed=src/win32_window.c");
     println!("cargo:rerun-if-changed=vendor/ffmpeg/include");
     println!("cargo:rerun-if-changed=assets/achlys-sync.ico");
     println!("cargo:rerun-if-env-changed=FFMPEG_INCLUDE_DIR");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-lib=user32");
+    }
 
     let include_dir = std::env::var_os("FFMPEG_INCLUDE_DIR")
         .map(PathBuf::from)
@@ -23,6 +27,7 @@ fn main() {
     build
         .file("src/mirror/ffmpeg_bridge.c")
         .file("src/adb/bt_bridge.c")
+        .file("src/win32_window.c")
         .include(&include_dir)
         .warnings(true);
 

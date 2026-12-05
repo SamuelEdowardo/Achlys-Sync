@@ -21,6 +21,10 @@ use tracing::{error, info, warn};
 const AUTO_DISCOVERY_INTERVAL: Duration = Duration::from_millis(3000);
 const BRAND_LOGO_RGBA_64: &[u8] = include_bytes!("../assets/achlys-sync-64.rgba");
 
+extern "C" {
+    fn rm_send_window_to_back() -> std::ffi::c_int;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
     Dashboard,
@@ -146,6 +150,7 @@ pub struct AchlysSyncApp {
     applied_theme: Option<ThemeMode>,
     applied_always_on_top: Option<bool>,
     applied_fullscreen: bool,
+    pending_send_to_back_ticks: u8,
 }
 
 impl AchlysSyncApp {
@@ -234,6 +239,7 @@ impl AchlysSyncApp {
             applied_theme: None,
             applied_always_on_top: None,
             applied_fullscreen: false,
+            pending_send_to_back_ticks: 0,
         };
 
         app.apply_theme(&cc.egui_ctx);
@@ -284,12 +290,29 @@ impl AchlysSyncApp {
                 }
             }
             StageMode::Normal => {
+                self.pending_send_to_back_ticks = 0;
                 if let Some(sz) = self.saved_normal_inner_size.take() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(sz));
                 }
             }
             StageMode::Fullscreen => {}
         }
+    }
+
+    fn trigger_background_obs_mode(&mut self, ctx: &egui::Context, aw: u32, ah: u32) {
+        let was_top = self.settings.always_on_top;
+        if was_top {
+            self.settings.always_on_top = false;
+            if self.settings.validate().is_ok() {
+                self.settings.save();
+            }
+            self.apply_always_on_top(ctx);
+        }
+        let was_stream_window = self.stage_mode == StageMode::StreamWindow;
+        self.set_stage_mode(ctx, StageMode::StreamWindow, aw, ah);
+        // Let viewport size/fullscreen/level transitions flush before reordering HWND_BOTTOM.
+        self.pending_send_to_back_ticks = if was_stream_window && !was_top { 1 } else { 2 };
+        ctx.request_repaint();
     }
 
     fn fit_window_to_aspect(&self, ctx: &egui::Context, aw: u32, ah: u32) {
@@ -353,6 +376,7 @@ impl AchlysSyncApp {
         };
 
         let mut toggle_stream_window = false;
+        let mut send_to_back = false;
         let mut toggle_fullscreen = false;
         let mut exit_stage_to_normal = false;
         let mut exit_settings = false;
@@ -368,6 +392,9 @@ impl AchlysSyncApp {
                     || i.consume_key(ctrl_shift, egui::Key::S))
             {
                 toggle_stream_window = true;
+            }
+            if is_active && i.consume_key(ctrl_shift, egui::Key::H) {
+                send_to_back = true;
             }
             if is_active
                 && (i.consume_key(egui::Modifiers::NONE, egui::Key::F11)
@@ -408,7 +435,9 @@ impl AchlysSyncApp {
         if exit_settings {
             self.active_view = ActiveView::Dashboard;
         }
-        if exit_stage_to_normal {
+        if send_to_back {
+            self.trigger_background_obs_mode(ctx, vw, vh);
+        } else if exit_stage_to_normal {
             self.set_stage_mode(ctx, StageMode::Normal, vw, vh);
         } else if toggle_fullscreen {
             let next = if self.stage_mode == StageMode::Fullscreen {
@@ -693,6 +722,7 @@ impl AchlysSyncApp {
         self.yuv_video_view.clear();
         self.stage_mode = StageMode::Normal;
         self.saved_normal_inner_size = None;
+        self.pending_send_to_back_ticks = 0;
         self.privacy_shield = false;
         self.input_locked = false;
         self.phone_screen_off = false;
@@ -872,6 +902,15 @@ impl eframe::App for AchlysSyncApp {
         self.apply_always_on_top(ctx);
         self.poll_background_events(ctx);
 
+        if self.pending_send_to_back_ticks > 0 {
+            self.pending_send_to_back_ticks -= 1;
+            if self.pending_send_to_back_ticks == 0 {
+                unsafe {
+                    let _ = rm_send_window_to_back();
+                }
+            }
+        }
+
         let session_snap = self.session.snapshot();
         self.handle_global_hotkeys(ctx, &session_snap);
 
@@ -888,6 +927,7 @@ impl eframe::App for AchlysSyncApp {
             }
             self.stage_mode = StageMode::Normal;
             self.saved_normal_inner_size = None;
+            self.pending_send_to_back_ticks = 0;
             self.privacy_shield = false;
             self.phone_screen_off = false;
         }
@@ -915,7 +955,9 @@ impl eframe::App for AchlysSyncApp {
             }
         }
 
-        let repaint_delay = if self.discovery.active_device.is_none() && !is_streaming {
+        let repaint_delay = if self.pending_send_to_back_ticks > 0 {
+            Duration::from_millis(16)
+        } else if self.discovery.active_device.is_none() && !is_streaming {
             Duration::from_millis(500)
         } else {
             Duration::from_secs(2)
@@ -1825,7 +1867,7 @@ impl AchlysSyncApp {
                         let mut exit_bar_hovered = false;
                         if show_clean_stage {
                             let top_right_zone = egui::Rect::from_min_max(
-                                egui::pos2((avail.max.x - 320.0).max(avail.min.x), avail.min.y),
+                                egui::pos2((avail.max.x - 440.0).max(avail.min.x), avail.min.y),
                                 egui::pos2(avail.max.x, avail.min.y + 58.0),
                             );
                             let hover_top_right = ctx.input(|i| {
@@ -1867,8 +1909,16 @@ impl AchlysSyncApp {
                                                         }
                                                         if self.stage_mode == StageMode::StreamWindow {
                                                             if ui
+                                                                .button("To Back")
+                                                                .on_hover_text("Move mirror window behind other apps (not taskbar-minimized) so OBS Window Capture keeps running live (Ctrl+Shift+H)")
+                                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                                .clicked()
+                                                            {
+                                                                self.trigger_background_obs_mode(ctx, aw, ah);
+                                                            }
+                                                            if ui
                                                                 .button("Minimize")
-                                                                .on_hover_text("Minimize window while audio & session continue running")
+                                                                .on_hover_text("Taskbar-minimize window (audio keeps running; use To Back instead if you need OBS video capture while hidden)")
                                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                                 .clicked()
                                                             {
@@ -2278,7 +2328,7 @@ impl AchlysSyncApp {
             if ui
                 .button("Stream Mode (F10)")
                 .on_hover_text(
-                    "Clean windowed mirror without sidebar/controls for OBS or background audio while minimized (Exit: F10, Esc, Ctrl+Shift+S)",
+                    "Clean windowed mirror without sidebar/controls for OBS (Exit: F10, Esc, Ctrl+Shift+S)",
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
@@ -2286,6 +2336,21 @@ impl AchlysSyncApp {
                 self.set_stage_mode(
                     ctx,
                     StageMode::StreamWindow,
+                    session_snap.metrics.video_width,
+                    session_snap.metrics.video_height,
+                );
+            }
+
+            if ui
+                .button("To Back (Ctrl+Shift+H)")
+                .on_hover_text(
+                    "OBS Background Mode: place clean mirror window behind other apps (not taskbar-minimized) so OBS Window Capture stays 100% live; click taskbar icon to bring back",
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.trigger_background_obs_mode(
+                    ctx,
                     session_snap.metrics.video_width,
                     session_snap.metrics.video_height,
                 );

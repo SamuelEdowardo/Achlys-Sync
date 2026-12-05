@@ -252,9 +252,27 @@ typedef struct RmVideoDecoder {
     int frame_decoded;
 } RmVideoDecoder;
 
-typedef int (*RmVideoFrameAllocCb)(void *user_ctx, int width, int height, int hw_active,
-                                   uint8_t **out_ptr, int *out_stride);
-typedef void (*RmVideoFrameCommitCb)(void *user_ctx, int width, int height, int hw_active);
+#define RM_PIX_RGBA 0
+#define RM_PIX_NV12 1
+#define RM_PIX_I420 2
+
+typedef int (*RmVideoFrameAllocCb)(void *user_ctx, int width, int height, int pix_fmt,
+                                   int byte_len, uint8_t **out_ptr);
+typedef void (*RmVideoFrameCommitCb)(void *user_ctx, int width, int height, int pix_fmt,
+                                     int hw_active, int is_bt709, int full_range);
+
+static void copy_plane_tight(uint8_t *dst, const uint8_t *src, int src_stride, int row_bytes,
+                             int rows) {
+    if (src_stride == row_bytes) {
+        memcpy(dst, src, (size_t)row_bytes * (size_t)rows);
+    } else {
+        for (int y = 0; y < rows; y++) {
+            memcpy(dst + (size_t)y * (size_t)row_bytes,
+                   src + (ptrdiff_t)y * (ptrdiff_t)src_stride,
+                   (size_t)row_bytes);
+        }
+    }
+}
 
 static int codec_supports_hw_type(const AVCodec *codec, enum AVHWDeviceType hw_type) {
     for (int i = 0;; ++i) {
@@ -443,29 +461,63 @@ int rm_video_decoder_decode(RmVideoDecoder *dec, const uint8_t *data, int len,
         }
 
         if (src->width > 0 && src->height > 0) {
-            dec->sws = g_ff.sws_getCachedContext(
-                dec->sws,
-                src->width, src->height, (enum AVPixelFormat)src->format,
-                src->width, src->height, AV_PIX_FMT_RGBA,
-                SWS_FAST_BILINEAR, NULL, NULL, NULL);
-            if (!dec->sws) {
-                write_err(err_buf, err_len, "Failed to create swscale RGBA context");
-                g_ff.av_frame_unref(dec->hw_frame);
-                g_ff.av_frame_unref(dec->sw_frame);
-                return -1;
-            }
+            int w = src->width;
+            int h = src->height;
+            int is_bt709 = (src->colorspace == AVCOL_SPC_BT709) ? 1 : 0;
+            int full_range = (src->color_range == AVCOL_RANGE_JPEG ||
+                              src->format == AV_PIX_FMT_YUVJ420P) ? 1 : 0;
+            int cw = (w + 1) / 2;
+            int ch = (h + 1) / 2;
+            int uv_w = cw * 2;
+            int y_bytes = w * h;
 
-            uint8_t *dst_ptr = NULL;
-            int dst_stride = 0;
-            if (alloc_cb(user_ctx, src->width, src->height, dec->hw_active, &dst_ptr, &dst_stride) == 0 && dst_ptr) {
-                uint8_t *dst_slices[1] = { dst_ptr };
-                int dst_strides[1] = { dst_stride };
-                g_ff.sws_scale(dec->sws,
-                               (const uint8_t *const *)src->data, src->linesize,
-                               0, src->height,
-                               dst_slices, dst_strides);
-                commit_cb(user_ctx, src->width, src->height, dec->hw_active);
-                decoded_count++;
+            if (src->format == AV_PIX_FMT_NV12 && src->data[0] && src->data[1]) {
+                int total = y_bytes + uv_w * ch;
+                uint8_t *dst_ptr = NULL;
+                if (alloc_cb(user_ctx, w, h, RM_PIX_NV12, total, &dst_ptr) == 0 && dst_ptr) {
+                    copy_plane_tight(dst_ptr, src->data[0], src->linesize[0], w, h);
+                    copy_plane_tight(dst_ptr + y_bytes, src->data[1], src->linesize[1], uv_w, ch);
+                    commit_cb(user_ctx, w, h, RM_PIX_NV12, dec->hw_active, is_bt709, full_range);
+                    decoded_count++;
+                }
+            } else if ((src->format == AV_PIX_FMT_YUV420P ||
+                        src->format == AV_PIX_FMT_YUVJ420P) &&
+                       src->data[0] && src->data[1] && src->data[2]) {
+                int uv_plane = cw * ch;
+                int total = y_bytes + uv_plane * 2;
+                uint8_t *dst_ptr = NULL;
+                if (alloc_cb(user_ctx, w, h, RM_PIX_I420, total, &dst_ptr) == 0 && dst_ptr) {
+                    copy_plane_tight(dst_ptr, src->data[0], src->linesize[0], w, h);
+                    copy_plane_tight(dst_ptr + y_bytes, src->data[1], src->linesize[1], cw, ch);
+                    copy_plane_tight(dst_ptr + y_bytes + uv_plane, src->data[2], src->linesize[2], cw, ch);
+                    commit_cb(user_ctx, w, h, RM_PIX_I420, dec->hw_active, is_bt709, full_range);
+                    decoded_count++;
+                }
+            } else {
+                dec->sws = g_ff.sws_getCachedContext(
+                    dec->sws,
+                    w, h, (enum AVPixelFormat)src->format,
+                    w, h, AV_PIX_FMT_NV12,
+                    SWS_FAST_BILINEAR, NULL, NULL, NULL);
+                if (!dec->sws) {
+                    write_err(err_buf, err_len, "Failed to create swscale NV12 context");
+                    g_ff.av_frame_unref(dec->hw_frame);
+                    g_ff.av_frame_unref(dec->sw_frame);
+                    return -1;
+                }
+
+                int total = y_bytes + uv_w * ch;
+                uint8_t *dst_ptr = NULL;
+                if (alloc_cb(user_ctx, w, h, RM_PIX_NV12, total, &dst_ptr) == 0 && dst_ptr) {
+                    uint8_t *dst_slices[2] = { dst_ptr, dst_ptr + y_bytes };
+                    int dst_strides[2] = { w, uv_w };
+                    g_ff.sws_scale(dec->sws,
+                                   (const uint8_t *const *)src->data, src->linesize,
+                                   0, h,
+                                   dst_slices, dst_strides);
+                    commit_cb(user_ctx, w, h, RM_PIX_NV12, dec->hw_active, is_bt709, full_range);
+                    decoded_count++;
+                }
             }
         }
 

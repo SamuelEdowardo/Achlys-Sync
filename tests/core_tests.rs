@@ -12,7 +12,10 @@ use achlys_sync::input::controller::{
     compute_content_rect, map_egui_key_to_android, map_egui_modifiers_to_android,
     map_viewer_to_android,
 };
-use achlys_sync::mirror::decoder::{verify_ffmpeg_runtime, LatestFrameSlot};
+use achlys_sync::mirror::decoder::{
+    verify_ffmpeg_runtime, LatestFrameSlot, PixelLayout, VideoFrameBuffer,
+};
+use achlys_sync::mirror::gl_renderer::supports_glsl_140;
 use achlys_sync::mirror::protocol::{
     decode_device_name, key_action, motion_action, motion_buttons, parse_packet_header,
     ConfigPacketMerger, ControlMessage, PacketHeader, CODEC_ID_H264, CODEC_ID_H265,
@@ -21,8 +24,8 @@ use achlys_sync::mirror::protocol::{
 use achlys_sync::mirror::server::locate_scrcpy_server;
 use achlys_sync::mirror::video::PacketPool;
 use achlys_sync::state::{
-    BitrateMode, CaptureOrientationMode, ConnectionPreference, MirrorSettings, QualityPreset,
-    ResolutionPreset, VideoCodecMode,
+    AudioBufferMode, BitrateMode, CaptureOrientationMode, ConnectionPreference, MirrorSettings,
+    QualityPreset, ResolutionPreset, VideoCodecMode,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -256,21 +259,33 @@ emulator-5554          offline transport_id:3
 #[test]
 fn test_latest_frame_slot_drops_stale_frames() {
     let slot = LatestFrameSlot::new();
+    let nv12_len = VideoFrameBuffer::expected_byte_len(4, 4, PixelLayout::Nv12);
     for i in 1..=3u64 {
-        let mut img = slot.take_spare_or_alloc(4, 4);
-        img.pixels_mut()[0] = egui::Color32::from_rgb(i as u8, 0, 0);
-        slot.publish(img, 4, 4, 2.5, "Software");
+        let mut data = slot.take_spare_or_alloc(nv12_len);
+        data[0] = i as u8;
+        slot.publish(
+            VideoFrameBuffer {
+                data,
+                width: 4,
+                height: 4,
+                layout: PixelLayout::Nv12,
+                is_bt709: false,
+                full_range: false,
+            },
+            2.5,
+            "Hardware (D3D11VA)",
+        );
     }
 
     let latest = slot
         .take_if_newer(0, None)
         .expect("latest frame must be available");
     assert_eq!(latest.seq, 3);
-    assert_eq!(latest.image.pixels()[0].r(), 3);
+    assert_eq!(latest.frame.y_plane()[0], 3);
 
     // Unwrap sole Arc owner and recycle buffer cleanly; no newer frame should remain.
-    let raw_spare = Arc::try_unwrap(latest.image).expect("test owns sole Arc<ColorImage>");
-    assert!(slot.take_if_newer(latest.seq, Some(raw_spare)).is_none());
+    let raw_spare = Arc::try_unwrap(latest.frame).expect("test owns sole Arc<VideoFrameBuffer>");
+    assert!(slot.take_if_newer(latest.seq, Some(raw_spare.data)).is_none());
 }
 
 #[test]
@@ -283,7 +298,9 @@ fn test_settings_validation() {
     assert!(!s.audio_dup);
     assert!(!s.audio_muted);
     assert_eq!(s.audio_volume, 1.0);
-    assert_eq!(s.config_version, 2);
+    assert!(s.audio_output_device.is_none());
+    assert_eq!(s.audio_buffer_mode, AudioBufferMode::Auto);
+    assert_eq!(s.config_version, 3);
     assert!(s.multi_link_offload);
     assert!(s.validate().is_ok());
 
@@ -385,9 +402,11 @@ fn test_bundled_runtime_resources_and_ffmpeg_load() {
 #[test]
 fn test_opus_decoder_and_cpal_output() {
     use achlys_sync::audio::decoder::FfmpegOpusDecoder;
-    use achlys_sync::audio::player::AudioPlayer;
+    use achlys_sync::audio::player::{list_output_devices, AudioPlayer};
     use std::sync::atomic::{AtomicBool, AtomicU32};
     use std::sync::Arc;
+
+    let _devs = list_output_devices();
 
     // RFC 6716 3-byte stereo 20ms Opus DTX/silence frame (960 samples/ch @ 48 kHz).
     let opus_frame = [0xFCu8, 0xFF, 0xFE];
@@ -415,7 +434,7 @@ fn test_opus_decoder_and_cpal_output() {
         tokio::spawn(async move {
             let vol = Arc::new(AtomicU32::new(1.0f32.to_bits()));
             let muted = Arc::new(AtomicBool::new(false));
-            match AudioPlayer::start(vol, muted) {
+            match AudioPlayer::start(vol, muted, None, AudioBufferMode::Auto) {
                 Ok((mut player, sr)) => {
                     println!("AudioPlayer started at {sr} Hz on Tokio worker");
                     player.push_samples(&pcm[..frames48.min(1024) * 2]);
@@ -469,4 +488,40 @@ fn test_v02_control_messages_codecs_and_packet_pool() {
     pool.give(v2);
 
     let (_has_radio, _devices) = query_windows_bluetooth_devices();
+}
+
+#[test]
+fn test_yuv_plane_layouts_and_glsl_version() {
+    // 1080x2400 NV12 -> Y = 2,592,000 bytes, UV = 540*2*1200 = 1,296,000 bytes.
+    let nv12_len = VideoFrameBuffer::expected_byte_len(1080, 2400, PixelLayout::Nv12);
+    assert_eq!(nv12_len, 1080 * 2400 * 3 / 2);
+
+    // Odd dimension 7x5 I420 -> Y = 35, cw = 4, ch = 3, U = 12, V = 12.
+    let i420_len = VideoFrameBuffer::expected_byte_len(7, 5, PixelLayout::I420);
+    assert_eq!(i420_len, 35 + 12 * 2);
+    let mut data = vec![0u8; i420_len];
+    data[0] = 200;
+    data[35] = 90;
+    data[35 + 12] = 160;
+    let buf = VideoFrameBuffer {
+        data,
+        width: 7,
+        height: 5,
+        layout: PixelLayout::I420,
+        is_bt709: true,
+        full_range: true,
+    };
+    assert_eq!(buf.chroma_dims(), (4, 3));
+    assert_eq!(buf.y_plane().len(), 35);
+    let (u, v_opt) = buf.chroma_planes();
+    assert_eq!(u.len(), 12);
+    assert_eq!(u[0], 90);
+    let v = v_opt.expect("I420 must expose separate V plane");
+    assert_eq!(v.len(), 12);
+    assert_eq!(v[0], 160);
+
+    assert!(supports_glsl_140("4.60 NVIDIA"));
+    assert!(supports_glsl_140("1.40 - Build 20.19"));
+    assert!(!supports_glsl_140("1.20 OpenGL"));
+    assert!(!supports_glsl_140("OpenGL ES GLSL 3.00"));
 }

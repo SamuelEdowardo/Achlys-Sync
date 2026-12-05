@@ -565,8 +565,17 @@ async fn run_session_lifecycle(
             let egui_ctx = egui_ctx.clone();
             let volume_bits = Arc::clone(&volume_bits);
             let muted = Arc::clone(&muted);
+            let preferred_out = settings.audio_output_device.clone();
+            let buffer_mode = settings.audio_buffer_mode;
             Some(tokio::spawn(async move {
-                AudioPipeline::run(audio_stream, volume_bits, muted, cancel_rx, move |active, note| {
+                AudioPipeline::run(
+                    audio_stream,
+                    volume_bits,
+                    muted,
+                    preferred_out,
+                    buffer_mode,
+                    cancel_rx,
+                    move |active, note| {
                     snapshot_tx.send_modify(|s| {
                         s.metrics.audio_active = active;
                         if !active {

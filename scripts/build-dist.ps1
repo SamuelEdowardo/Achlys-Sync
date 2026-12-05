@@ -53,7 +53,7 @@ foreach ($dll in $FfmpegRuntimeDlls) {
 Copy-Item "$Root\resources\ffmpeg\LICENSE" "$DistRoot\resources\ffmpeg\" -Force
 Copy-Item "$Root\resources\ffmpeg\README.txt" "$DistRoot\resources\ffmpeg\" -Force
 
-$ZipPath = Join-Path $Root "dist\Achlys-Sync-0.2.0-win64-portable.zip"
+$ZipPath = Join-Path $Root "dist\Achlys-Sync-0.2.5-win64-portable.zip"
 if (Test-Path $ZipPath) {
     Remove-Item $ZipPath -Force
 }

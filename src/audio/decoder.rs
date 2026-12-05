@@ -1,6 +1,6 @@
 use crate::audio::player::AudioPlayer;
 use crate::mirror::protocol::{parse_packet_header, PacketHeader, CODEC_ID_OPUS, PACKET_HEADER_SIZE};
-use crate::state::{AppError, AppResult};
+use crate::state::{AppError, AppResult, AudioBufferMode};
 use std::ffi::{c_char, c_int, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::Arc;
@@ -98,10 +98,13 @@ impl AudioPipeline {
     /// Runs the isolated audio reception, Opus decoding, and CPAL playback task.
     /// Any device-side audio refusal or codec limitation is reported gracefully via `on_status`
     /// without interrupting the video pipeline.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run(
         mut stream: TcpStream,
         volume_bits: Arc<AtomicU32>,
         muted: Arc<AtomicBool>,
+        preferred_output_device: Option<String>,
+        buffer_mode: AudioBufferMode,
         mut cancel_rx: watch::Receiver<bool>,
         mut on_status: impl FnMut(bool, Option<String>) + Send + 'static,
     ) {
@@ -137,7 +140,12 @@ impl AudioPipeline {
             return;
         }
 
-        let (mut player, sample_rate) = match AudioPlayer::start(volume_bits, muted) {
+        let (mut player, sample_rate) = match AudioPlayer::start(
+            volume_bits,
+            muted,
+            preferred_output_device.as_deref(),
+            buffer_mode,
+        ) {
             Ok(res) => res,
             Err(err) => {
                 warn!("Windows audio playback unavailable: {}", err);

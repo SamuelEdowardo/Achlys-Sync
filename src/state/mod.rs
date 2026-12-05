@@ -185,6 +185,31 @@ impl CaptureOrientationMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioBufferMode {
+    Auto,
+    LowLatency,
+    Stable,
+}
+
+impl AudioBufferMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Balanced (Default)",
+            Self::LowLatency => "Low Latency (~10 ms)",
+            Self::Stable => "High Stability (Wi-Fi)",
+        }
+    }
+
+    pub fn ring_buffer_ms(self) -> usize {
+        match self {
+            Self::LowLatency => 80,
+            Self::Auto => 180,
+            Self::Stable => 280,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HwDecodeMode {
     Automatic,
     SoftwareOnly,
@@ -219,6 +244,8 @@ pub struct MirrorSettings {
     pub audio_dup: bool,
     pub audio_volume: f32,
     pub audio_muted: bool,
+    pub audio_output_device: Option<String>,
+    pub audio_buffer_mode: AudioBufferMode,
     pub connection_preference: ConnectionPreference,
     pub transport_priority: crate::adb::PreferredTransport,
     pub multi_link_offload: bool,
@@ -234,7 +261,7 @@ pub struct MirrorSettings {
 impl Default for MirrorSettings {
     fn default() -> Self {
         Self {
-            config_version: 2,
+            config_version: 3,
             quality_preset: QualityPreset::Custom,
             resolution: ResolutionPreset::Native,
             fps: 60,
@@ -245,6 +272,8 @@ impl Default for MirrorSettings {
             audio_dup: false,
             audio_volume: 1.0,
             audio_muted: false,
+            audio_output_device: None,
+            audio_buffer_mode: AudioBufferMode::Auto,
             connection_preference: ConnectionPreference::Any,
             transport_priority: crate::adb::PreferredTransport::AutoFastestFirst,
             multi_link_offload: true,
@@ -340,7 +369,9 @@ impl MirrorSettings {
         if settings.config_version < 2 {
             settings.multi_link_offload = true;
             settings.transport_priority = crate::adb::PreferredTransport::AutoFastestFirst;
-            settings.config_version = 2;
+        }
+        if settings.config_version < 3 {
+            settings.config_version = 3;
             settings.save();
         }
         if settings.validate().is_err() {

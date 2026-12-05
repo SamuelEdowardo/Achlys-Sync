@@ -1,0 +1,651 @@
+use crate::mirror::decoder::{LatestFrameSlot, PixelLayout, VideoFrameBuffer};
+use eframe::egui_glow;
+use eframe::glow::{self, HasContext as _};
+use std::sync::{Arc, Mutex};
+use tracing::{error, info};
+
+#[rustfmt::skip]
+const QUAD_VERTICES: [f32; 16] = [
+    // pos_x, pos_y, u, v
+    -1.0,  1.0, 0.0, 0.0,
+    -1.0, -1.0, 0.0, 1.0,
+     1.0,  1.0, 1.0, 0.0,
+     1.0, -1.0, 1.0, 1.0,
+];
+
+const VERT_140: &str = r#"#version 140
+in vec2 a_pos;
+in vec2 a_uv;
+out vec2 v_uv;
+void main() {
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+    v_uv = a_uv;
+}
+"#;
+
+const FRAG_140: &str = r#"#version 140
+uniform sampler2D u_tex_y;
+uniform sampler2D u_tex_uv;
+uniform sampler2D u_tex_v;
+uniform int u_mode;
+uniform int u_bt709;
+uniform int u_full_range;
+in vec2 v_uv;
+out vec4 frag_color;
+
+void main() {
+    float y_raw = texture(u_tex_y, v_uv).r;
+    float u_raw;
+    float v_raw;
+    if (u_mode == 1) {
+        vec2 uv = texture(u_tex_uv, v_uv).rg;
+        u_raw = uv.r;
+        v_raw = uv.g;
+    } else {
+        u_raw = texture(u_tex_uv, v_uv).r;
+        v_raw = texture(u_tex_v, v_uv).r;
+    }
+
+    float y = u_full_range != 0 ? y_raw : (y_raw - 0.0627451) * 1.16438356;
+    float u = u_full_range != 0 ? (u_raw - 0.5) : (u_raw - 0.5019608) * 1.13839286;
+    float v = u_full_range != 0 ? (v_raw - 0.5) : (v_raw - 0.5019608) * 1.13839286;
+
+    vec3 rgb;
+    if (u_bt709 != 0) {
+        rgb.r = y + 1.5748 * v;
+        rgb.g = y - 0.187324 * u - 0.468124 * v;
+        rgb.b = y + 1.8556 * u;
+    } else {
+        rgb.r = y + 1.402 * v;
+        rgb.g = y - 0.344136 * u - 0.714136 * v;
+        rgb.b = y + 1.772 * u;
+    }
+    frag_color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}
+"#;
+
+const VERT_120: &str = r#"#version 120
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+varying vec2 v_uv;
+void main() {
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+    v_uv = a_uv;
+}
+"#;
+
+const FRAG_120: &str = r#"#version 120
+uniform sampler2D u_tex_y;
+uniform sampler2D u_tex_uv;
+uniform sampler2D u_tex_v;
+uniform int u_mode;
+uniform int u_bt709;
+uniform int u_full_range;
+varying vec2 v_uv;
+
+void main() {
+    float y_raw = texture2D(u_tex_y, v_uv).r;
+    float u_raw;
+    float v_raw;
+    if (u_mode == 1) {
+        vec4 uv = texture2D(u_tex_uv, v_uv);
+        u_raw = uv.r;
+        v_raw = uv.a;
+    } else {
+        u_raw = texture2D(u_tex_uv, v_uv).r;
+        v_raw = texture2D(u_tex_v, v_uv).r;
+    }
+
+    float y = u_full_range != 0 ? y_raw : (y_raw - 0.0627451) * 1.16438356;
+    float u = u_full_range != 0 ? (u_raw - 0.5) : (u_raw - 0.5019608) * 1.13839286;
+    float v = u_full_range != 0 ? (v_raw - 0.5) : (v_raw - 0.5019608) * 1.13839286;
+
+    vec3 rgb;
+    if (u_bt709 != 0) {
+        rgb.r = y + 1.5748 * v;
+        rgb.g = y - 0.187324 * u - 0.468124 * v;
+        rgb.b = y + 1.8556 * u;
+    } else {
+        rgb.r = y + 1.402 * v;
+        rgb.g = y - 0.344136 * u - 0.714136 * v;
+        rgb.b = y + 1.772 * u;
+    }
+    gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}
+"#;
+
+struct GlResources {
+    program: glow::Program,
+    vao: Option<glow::VertexArray>,
+    vbo: glow::Buffer,
+    tex_y: glow::Texture,
+    tex_u_or_uv: glow::Texture,
+    tex_v: glow::Texture,
+    u_tex_y: Option<glow::UniformLocation>,
+    u_tex_uv: Option<glow::UniformLocation>,
+    u_tex_v: Option<glow::UniformLocation>,
+    u_mode: Option<glow::UniformLocation>,
+    u_bt709: Option<glow::UniformLocation>,
+    u_full_range: Option<glow::UniformLocation>,
+    attr_pos: u32,
+    attr_uv: u32,
+    use_r8_rg8: bool,
+    alloc_w: u32,
+    alloc_h: u32,
+    alloc_layout: Option<PixelLayout>,
+    last_is_bt709: bool,
+    last_full_range: bool,
+}
+
+impl GlResources {
+    unsafe fn create(gl: &glow::Context) -> Result<Self, String> {
+        let glsl_ver = gl.get_parameter_string(glow::SHADING_LANGUAGE_VERSION);
+        let use_140 = supports_glsl_140(&glsl_ver);
+        let (vert_src, frag_src) = if use_140 {
+            (VERT_140, FRAG_140)
+        } else {
+            (VERT_120, FRAG_120)
+        };
+
+        let vs = compile_gl_shader(gl, glow::VERTEX_SHADER, vert_src)?;
+        let fs = match compile_gl_shader(gl, glow::FRAGMENT_SHADER, frag_src) {
+            Ok(s) => s,
+            Err(e) => {
+                gl.delete_shader(vs);
+                return Err(e);
+            }
+        };
+
+        let program = gl.create_program().map_err(|e| format!("create_program: {e}"))?;
+        gl.attach_shader(program, vs);
+        gl.attach_shader(program, fs);
+        gl.link_program(program);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        if !gl.get_program_link_status(program) {
+            let log = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            return Err(format!("YUV shader link failed: {log}"));
+        }
+
+        let attr_pos = gl.get_attrib_location(program, "a_pos").unwrap_or(0);
+        let attr_uv = gl.get_attrib_location(program, "a_uv").unwrap_or(1);
+
+        let vao = gl.create_vertex_array().ok();
+        let vbo = gl.create_buffer().map_err(|e| format!("create_buffer: {e}"))?;
+
+        if let Some(v) = vao {
+            gl.bind_vertex_array(Some(v));
+        }
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        let vert_bytes = std::slice::from_raw_parts(
+            QUAD_VERTICES.as_ptr() as *const u8,
+            std::mem::size_of_val(&QUAD_VERTICES),
+        );
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vert_bytes, glow::STATIC_DRAW);
+
+        let stride = (4 * std::mem::size_of::<f32>()) as i32;
+        gl.enable_vertex_attrib_array(attr_pos);
+        gl.vertex_attrib_pointer_f32(attr_pos, 2, glow::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(attr_uv);
+        gl.vertex_attrib_pointer_f32(
+            attr_uv,
+            2,
+            glow::FLOAT,
+            false,
+            stride,
+            (2 * std::mem::size_of::<f32>()) as i32,
+        );
+        if vao.is_some() {
+            gl.bind_vertex_array(None);
+        }
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+
+        let tex_y = create_video_texture(gl)?;
+        let tex_u_or_uv = create_video_texture(gl)?;
+        let tex_v = create_video_texture(gl)?;
+
+        let u_tex_y = gl.get_uniform_location(program, "u_tex_y");
+        let u_tex_uv = gl.get_uniform_location(program, "u_tex_uv");
+        let u_tex_v = gl.get_uniform_location(program, "u_tex_v");
+        let u_mode = gl.get_uniform_location(program, "u_mode");
+        let u_bt709 = gl.get_uniform_location(program, "u_bt709");
+        let u_full_range = gl.get_uniform_location(program, "u_full_range");
+
+        info!(
+            "Initialized OpenGL YUV/NV12 shader renderer (GLSL='{}', core_r8={})",
+            glsl_ver, use_140
+        );
+
+        Ok(Self {
+            program,
+            vao,
+            vbo,
+            tex_y,
+            tex_u_or_uv,
+            tex_v,
+            u_tex_y,
+            u_tex_uv,
+            u_tex_v,
+            u_mode,
+            u_bt709,
+            u_full_range,
+            attr_pos,
+            attr_uv,
+            use_r8_rg8: use_140,
+            alloc_w: 0,
+            alloc_h: 0,
+            alloc_layout: None,
+            last_is_bt709: false,
+            last_full_range: false,
+        })
+    }
+
+    unsafe fn upload_frame(&mut self, gl: &glow::Context, frame: &VideoFrameBuffer) {
+        if frame.width == 0 || frame.height == 0 || frame.layout == PixelLayout::Rgba {
+            return;
+        }
+        let w = frame.width;
+        let h = frame.height;
+        let (cw, ch) = frame.chroma_dims();
+        let realloc = self.alloc_w != w
+            || self.alloc_h != h
+            || self.alloc_layout != Some(frame.layout);
+
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+
+        let (single_internal, single_fmt) = if self.use_r8_rg8 {
+            (glow::R8 as i32, glow::RED)
+        } else {
+            (glow::LUMINANCE as i32, glow::LUMINANCE)
+        };
+        let (dual_internal, dual_fmt) = if self.use_r8_rg8 {
+            (glow::RG8 as i32, glow::RG)
+        } else {
+            (glow::LUMINANCE_ALPHA as i32, glow::LUMINANCE_ALPHA)
+        };
+
+        let y_bytes = frame.y_plane();
+        upload_plane_2d(
+            gl,
+            self.tex_y,
+            w as i32,
+            h as i32,
+            single_internal,
+            single_fmt,
+            y_bytes,
+            realloc,
+        );
+
+        let (c0, c1_opt) = frame.chroma_planes();
+        match frame.layout {
+            PixelLayout::Nv12 => {
+                upload_plane_2d(
+                    gl,
+                    self.tex_u_or_uv,
+                    cw as i32,
+                    ch as i32,
+                    dual_internal,
+                    dual_fmt,
+                    c0,
+                    realloc,
+                );
+            }
+            PixelLayout::I420 => {
+                upload_plane_2d(
+                    gl,
+                    self.tex_u_or_uv,
+                    cw as i32,
+                    ch as i32,
+                    single_internal,
+                    single_fmt,
+                    c0,
+                    realloc,
+                );
+                if let Some(v_bytes) = c1_opt {
+                    upload_plane_2d(
+                        gl,
+                        self.tex_v,
+                        cw as i32,
+                        ch as i32,
+                        single_internal,
+                        single_fmt,
+                        v_bytes,
+                        realloc,
+                    );
+                }
+            }
+            PixelLayout::Rgba => {}
+        }
+
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+
+        self.alloc_w = w;
+        self.alloc_h = h;
+        self.alloc_layout = Some(frame.layout);
+        self.last_is_bt709 = frame.is_bt709;
+        self.last_full_range = frame.full_range;
+    }
+
+    unsafe fn draw(&self, gl: &glow::Context) {
+        let Some(layout) = self.alloc_layout else {
+            return;
+        };
+        gl.disable(glow::DEPTH_TEST);
+        gl.disable(glow::CULL_FACE);
+        gl.disable(glow::BLEND);
+
+        gl.use_program(Some(self.program));
+
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.tex_y));
+        gl.uniform_1_i32(self.u_tex_y.as_ref(), 0);
+
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.tex_u_or_uv));
+        gl.uniform_1_i32(self.u_tex_uv.as_ref(), 1);
+
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.tex_v));
+        gl.uniform_1_i32(self.u_tex_v.as_ref(), 2);
+
+        let mode_val = match layout {
+            PixelLayout::Nv12 => 1,
+            PixelLayout::I420 => 2,
+            PixelLayout::Rgba => 0,
+        };
+        gl.uniform_1_i32(self.u_mode.as_ref(), mode_val);
+        gl.uniform_1_i32(self.u_bt709.as_ref(), i32::from(self.last_is_bt709));
+        gl.uniform_1_i32(self.u_full_range.as_ref(), i32::from(self.last_full_range));
+
+        if let Some(vao) = self.vao {
+            gl.bind_vertex_array(Some(vao));
+        } else {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            let stride = (4 * std::mem::size_of::<f32>()) as i32;
+            gl.enable_vertex_attrib_array(self.attr_pos);
+            gl.vertex_attrib_pointer_f32(self.attr_pos, 2, glow::FLOAT, false, stride, 0);
+            gl.enable_vertex_attrib_array(self.attr_uv);
+            gl.vertex_attrib_pointer_f32(
+                self.attr_uv,
+                2,
+                glow::FLOAT,
+                false,
+                stride,
+                (2 * std::mem::size_of::<f32>()) as i32,
+            );
+        }
+
+        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+
+        if self.vao.is_some() {
+            gl.bind_vertex_array(None);
+        } else {
+            gl.disable_vertex_attrib_array(self.attr_pos);
+            gl.disable_vertex_attrib_array(self.attr_uv);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.use_program(None);
+    }
+
+    unsafe fn destroy(&self, gl: &glow::Context) {
+        gl.delete_texture(self.tex_y);
+        gl.delete_texture(self.tex_u_or_uv);
+        gl.delete_texture(self.tex_v);
+        gl.delete_buffer(self.vbo);
+        if let Some(vao) = self.vao {
+            gl.delete_vertex_array(vao);
+        }
+        gl.delete_program(self.program);
+    }
+}
+
+struct GlState {
+    pending_frame: Option<Arc<VideoFrameBuffer>>,
+    retired_frame: Option<Arc<VideoFrameBuffer>>,
+    has_frame: bool,
+    resources: Option<GlResources>,
+    init_failed: bool,
+}
+
+#[derive(Clone)]
+pub struct GlYuvVideoView {
+    state: Arc<Mutex<GlState>>,
+}
+
+impl GlYuvVideoView {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(GlState {
+                pending_frame: None,
+                retired_frame: None,
+                has_frame: false,
+                resources: None,
+                init_failed: false,
+            })),
+        }
+    }
+
+    pub fn has_frame(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_frame
+    }
+
+    pub fn submit_frame(&self, frame: Arc<VideoFrameBuffer>, slot: &LatestFrameSlot) {
+        let (old_pending, old_retired) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let old_p = guard.pending_frame.replace(frame);
+            let old_r = guard.retired_frame.take();
+            guard.has_frame = true;
+            (old_p, old_r)
+        };
+        if let Some(prev) = old_pending {
+            if let Ok(raw) = Arc::try_unwrap(prev) {
+                slot.return_spare(raw.data);
+            }
+        }
+        if let Some(prev) = old_retired {
+            if let Ok(raw) = Arc::try_unwrap(prev) {
+                slot.return_spare(raw.data);
+            }
+        }
+    }
+
+    pub fn reclaim_retired(&self, slot: &LatestFrameSlot) {
+        let ret = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retired_frame.take()
+        };
+        if let Some(prev) = ret {
+            if let Ok(raw) = Arc::try_unwrap(prev) {
+                slot.return_spare(raw.data);
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_frame = None;
+        guard.retired_frame = None;
+        guard.has_frame = false;
+    }
+
+    pub fn paint_callback(&self, rect: egui::Rect, slot: Arc<LatestFrameSlot>) -> egui::PaintCallback {
+        let state = Arc::clone(&self.state);
+        egui::PaintCallback {
+            rect,
+            callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+                let gl = painter.gl();
+                let mut released: Option<Arc<VideoFrameBuffer>> = None;
+                {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.init_failed {
+                        return;
+                    }
+                    if guard.resources.is_none() {
+                        match unsafe { GlResources::create(gl) } {
+                            Ok(res) => guard.resources = Some(res),
+                            Err(err) => {
+                                error!("Failed creating OpenGL YUV shader renderer: {}", err);
+                                guard.init_failed = true;
+                                return;
+                            }
+                        }
+                    }
+
+                    let pending = guard.pending_frame.take();
+                    let has_frame = guard.has_frame;
+                    if let Some(ref mut res) = guard.resources {
+                        if let Some(ref frame) = pending {
+                            unsafe { res.upload_frame(gl, frame) };
+                            released = pending;
+                        }
+                        if has_frame {
+                            unsafe { res.draw(gl) };
+                        }
+                    }
+                    if let Some(ref rel) = released {
+                        if Arc::strong_count(rel) > 1 {
+                            guard.retired_frame = Some(Arc::clone(rel));
+                        }
+                    }
+                }
+                if let Some(rel) = released {
+                    if let Ok(raw) = Arc::try_unwrap(rel) {
+                        slot.return_spare(raw.data);
+                    }
+                }
+            })),
+        }
+    }
+
+    pub fn destroy_gl(&self, gl: Option<&glow::Context>) {
+        let res_opt = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending_frame = None;
+            guard.retired_frame = None;
+            guard.has_frame = false;
+            guard.resources.take()
+        };
+        if let (Some(gl_ctx), Some(res)) = (gl, res_opt) {
+            unsafe { res.destroy(gl_ctx) };
+        }
+    }
+}
+
+impl Default for GlYuvVideoView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+unsafe fn compile_gl_shader(
+    gl: &glow::Context,
+    shader_type: u32,
+    src: &str,
+) -> Result<glow::Shader, String> {
+    let shader = gl
+        .create_shader(shader_type)
+        .map_err(|e| format!("create_shader: {e}"))?;
+    gl.shader_source(shader, src);
+    gl.compile_shader(shader);
+    if !gl.get_shader_compile_status(shader) {
+        let log = gl.get_shader_info_log(shader);
+        gl.delete_shader(shader);
+        return Err(format!("shader compile failed: {log}"));
+    }
+    Ok(shader)
+}
+
+unsafe fn create_video_texture(gl: &glow::Context) -> Result<glow::Texture, String> {
+    let tex = gl
+        .create_texture()
+        .map_err(|e| format!("create_texture: {e}"))?;
+    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_MIN_FILTER,
+        glow::LINEAR as i32,
+    );
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_MAG_FILTER,
+        glow::LINEAR as i32,
+    );
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_WRAP_S,
+        glow::CLAMP_TO_EDGE as i32,
+    );
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_WRAP_T,
+        glow::CLAMP_TO_EDGE as i32,
+    );
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    Ok(tex)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn upload_plane_2d(
+    gl: &glow::Context,
+    tex: glow::Texture,
+    width: i32,
+    height: i32,
+    internal_format: i32,
+    format: u32,
+    bytes: &[u8],
+    realloc: bool,
+) {
+    let expected = width as usize * height as usize * if format == glow::RG || format == glow::LUMINANCE_ALPHA { 2 } else { 1 };
+    if bytes.len() < expected {
+        return;
+    }
+    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+    if realloc {
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            internal_format,
+            width,
+            height,
+            0,
+            format,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&bytes[..expected])),
+        );
+    } else {
+        gl.tex_sub_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            0,
+            0,
+            width,
+            height,
+            format,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&bytes[..expected])),
+        );
+    }
+}
+
+pub fn supports_glsl_140(glsl_ver: &str) -> bool {
+    let Some(idx) = glsl_ver.find(|c: char| c.is_ascii_digit()) else {
+        return false;
+    };
+    if glsl_ver[..idx].contains(" ES ") {
+        return false;
+    }
+    let ver = glsl_ver[idx..]
+        .split_once(' ')
+        .map_or(&glsl_ver[idx..], |(v, _)| v);
+    let mut parts = ver.split('.');
+    let maj: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let min: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    maj > 1 || (maj == 1 && min >= 40)
+}

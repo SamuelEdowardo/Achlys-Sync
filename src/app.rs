@@ -3,22 +3,22 @@ use crate::adb::{
     ConnectionType, DiscoverySnapshot, HybridProvisionReport, MdnsAdbService, MdnsServiceKind,
     PreferredTransport,
 };
+use crate::audio::list_output_devices;
 use crate::input::{compute_content_rect, InputController, NavAction};
 use crate::mirror::decoder::verify_ffmpeg_runtime;
+use crate::mirror::gl_renderer::GlYuvVideoView;
 use crate::mirror::server::locate_scrcpy_server;
 use crate::state::session::{SessionManager, SessionPhase, SessionSnapshot};
 use crate::state::{
-    BitrateMode, CaptureOrientationMode, ConnectionPreference, HwDecodeMode, MirrorSettings,
-    QualityPreset, ResolutionPreset, ThemeMode, VideoCodecMode,
+    AudioBufferMode, BitrateMode, CaptureOrientationMode, ConnectionPreference, HwDecodeMode,
+    MirrorSettings, QualityPreset, ResolutionPreset, ThemeMode, VideoCodecMode,
 };
-use std::collections::VecDeque;
-use std::sync::{mpsc as std_mpsc, Arc};
+use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tracing::{error, info, warn};
 
 const AUTO_DISCOVERY_INTERVAL: Duration = Duration::from_millis(3000);
-const MAX_RETIRED_IMAGES: usize = 6;
 const BRAND_LOGO_RGBA_64: &[u8] = include_bytes!("../assets/achlys-sync-64.rgba");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,11 +131,10 @@ pub struct AchlysSyncApp {
     wifi_busy: Option<String>,
     wifi_feedback: Option<(bool, String)>,
 
-    // Mirror viewer texture, zero-alloc frame recycler, and streamer/input state.
-    mirror_texture: Option<egui::TextureHandle>,
+    // Mirror viewer GPU YUV/NV12 renderer, zero-alloc frame recycling, and streamer/input state.
+    yuv_video_view: GlYuvVideoView,
     last_frame_seq: u64,
-    active_frame_image: Option<Arc<egui::ColorImage>>,
-    retired_images: VecDeque<Arc<egui::ColorImage>>,
+    audio_output_devices: Vec<String>,
     input_controller: Option<InputController>,
     touch_simulation: bool,
     stage_mode: StageMode,
@@ -221,10 +220,9 @@ impl AchlysSyncApp {
             remembered_wifi_endpoint: None,
             wifi_busy: None,
             wifi_feedback: None,
-            mirror_texture: None,
+            yuv_video_view: GlYuvVideoView::new(),
             last_frame_seq: 0,
-            active_frame_image: None,
-            retired_images: VecDeque::with_capacity(MAX_RETIRED_IMAGES),
+            audio_output_devices: list_output_devices(),
             input_controller: None,
             touch_simulation: true,
             stage_mode: StageMode::Normal,
@@ -663,9 +661,7 @@ impl AchlysSyncApp {
             return;
         }
         self.last_frame_seq = 0;
-        self.mirror_texture = None;
-        self.active_frame_image = None;
-        self.retired_images.clear();
+        self.yuv_video_view.clear();
         self.phone_screen_off = false;
 
         let offload_serial = if self.settings.multi_link_offload
@@ -694,9 +690,7 @@ impl AchlysSyncApp {
         self.session.stop_session_sync();
         self.input_controller = None;
         self.last_frame_seq = 0;
-        self.mirror_texture = None;
-        self.active_frame_image = None;
-        self.retired_images.clear();
+        self.yuv_video_view.clear();
         self.stage_mode = StageMode::Normal;
         self.saved_normal_inner_size = None;
         self.privacy_shield = false;
@@ -862,47 +856,12 @@ impl AchlysSyncApp {
         }
     }
 
-    fn pull_latest_video_frame(&mut self, ctx: &egui::Context) {
+    fn pull_latest_video_frame(&mut self) {
         let slot = self.session.latest_frame_slot();
-
-        // Recycle any retired Arc<ColorImage> once egui has released the previous GPU upload reference.
-        let mut first_spare: Option<egui::ColorImage> = None;
-        let retired_count = self.retired_images.len();
-        for _ in 0..retired_count {
-            if let Some(arc_img) = self.retired_images.pop_front() {
-                match Arc::try_unwrap(arc_img) {
-                    Ok(raw) => {
-                        if first_spare.is_none() {
-                            first_spare = Some(raw);
-                        } else {
-                            slot.return_spare(raw);
-                        }
-                    }
-                    Err(still_shared) => {
-                        if self.retired_images.len() < MAX_RETIRED_IMAGES {
-                            self.retired_images.push_back(still_shared);
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(frame) = slot.take_if_newer(self.last_frame_seq, first_spare) {
+        self.yuv_video_view.reclaim_retired(&slot);
+        if let Some(frame) = slot.take_if_newer(self.last_frame_seq, None) {
             self.last_frame_seq = frame.seq;
-            if let Some(prev_active) = self.active_frame_image.replace(Arc::clone(&frame.image)) {
-                if self.retired_images.len() < MAX_RETIRED_IMAGES {
-                    self.retired_images.push_back(prev_active);
-                }
-            }
-            if let Some(tex) = self.mirror_texture.as_mut() {
-                tex.set(frame.image, egui::TextureOptions::LINEAR);
-            } else {
-                self.mirror_texture = Some(ctx.load_texture(
-                    "android_mirror_frame",
-                    frame.image,
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
+            self.yuv_video_view.submit_frame(frame.frame, &slot);
         }
     }
 }
@@ -918,8 +877,8 @@ impl eframe::App for AchlysSyncApp {
 
         let is_streaming = matches!(session_snap.phase, SessionPhase::Active);
         if is_streaming {
-            // Never pause frame pulls when unfocused/minimized so OBS Window Capture stays live.
-            self.pull_latest_video_frame(ctx);
+            // Never pause frame pulls when unfocused/minimized so OBS Window Capture & audio stay live.
+            self.pull_latest_video_frame();
             if self.input_controller.is_none() {
                 self.sync_input_controller();
             }
@@ -1046,9 +1005,10 @@ impl eframe::App for AchlysSyncApp {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         info!("Achlys Sync closing; stopping active session and cleaning up resources");
         self.stop_mirroring();
+        self.yuv_video_view.destroy_gl(gl);
         if self.settings.stop_adb_on_exit {
             if let Some(ref adb) = self.adb {
                 adb.kill_server_blocking();
@@ -2028,18 +1988,12 @@ impl AchlysSyncApp {
                                         });
                                     });
                             });
-                        } else if let Some(ref tex) = self.mirror_texture {
+                        } else if self.yuv_video_view.has_frame() && aw > 0 && ah > 0 {
                             let content = compute_content_rect(avail, aw, ah);
                             let content_egui = content.to_egui_rect();
-                            ui.painter().image(
-                                tex.id(),
-                                content_egui,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                egui::Color32::WHITE,
-                            );
+                            let slot = self.session.latest_frame_slot();
+                            ui.painter()
+                                .add(self.yuv_video_view.paint_callback(content_egui, slot));
 
                             let response = ui.interact(
                                 content_egui,
@@ -2784,6 +2738,75 @@ impl AchlysSyncApp {
                                     dirty = true;
                                     live_audio_changed = true;
                                 }
+                                ui.add_enabled_ui(self.settings.audio_enabled, |ui| {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        let selected_label = self
+                                            .settings
+                                            .audio_output_device
+                                            .as_deref()
+                                            .unwrap_or("System Default (Windows)");
+                                        egui::ComboBox::from_id_salt("audio_output_dev_combo")
+                                            .selected_text(selected_label)
+                                            .width(260.0)
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut self.settings.audio_output_device,
+                                                        None,
+                                                        "System Default (Windows)",
+                                                    )
+                                                    .changed()
+                                                {
+                                                    dirty = true;
+                                                    live_audio_changed = true;
+                                                }
+                                                for name in self.audio_output_devices.clone() {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut self.settings.audio_output_device,
+                                                            Some(name.clone()),
+                                                            name,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                        live_audio_changed = true;
+                                                    }
+                                                }
+                                            });
+                                        if ui
+                                            .button("Refresh")
+                                            .on_hover_text("Scan Windows audio output devices")
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            self.audio_output_devices = list_output_devices();
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    egui::ComboBox::from_id_salt("audio_buf_combo")
+                                        .selected_text(self.settings.audio_buffer_mode.label())
+                                        .show_ui(ui, |ui| {
+                                            for mode in [
+                                                AudioBufferMode::Auto,
+                                                AudioBufferMode::LowLatency,
+                                                AudioBufferMode::Stable,
+                                            ] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut self.settings.audio_buffer_mode,
+                                                        mode,
+                                                        mode.label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    dirty = true;
+                                                    live_audio_changed = true;
+                                                }
+                                            }
+                                        });
+                                });
                             });
                             ui.end_row();
 

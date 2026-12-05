@@ -1,9 +1,11 @@
 pub mod decoder;
+pub mod gl_renderer;
 pub mod protocol;
 pub mod server;
 pub mod video;
 
-pub use decoder::{LatestFrameSlot, VideoDecoderRunner};
+pub use decoder::{LatestFrameSlot, PixelLayout, VideoDecoderRunner, VideoFrameBuffer};
+pub use gl_renderer::GlYuvVideoView;
 pub use protocol::{
     ControlMessage, MediaPacketHeader, PacketHeader, StreamSessionMeta, SCRCPY_SERVER_VERSION,
 };

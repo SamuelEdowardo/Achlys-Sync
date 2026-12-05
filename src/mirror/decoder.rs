@@ -1,7 +1,6 @@
 use crate::mirror::protocol::CODEC_ID_H265;
 use crate::mirror::video::{PacketPool, VideoEvent};
 use crate::state::{AppError, AppResult, HwDecodeMode};
-use egui::{Color32, ColorImage};
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -9,6 +8,9 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 const MAX_SPARE_FRAMES: usize = 4;
+
+const RM_PIX_NV12: c_int = 1;
+const RM_PIX_I420: c_int = 2;
 
 #[repr(C)]
 struct RmVideoDecoder {
@@ -19,13 +21,20 @@ type AllocCallback = extern "C" fn(
     user_ctx: *mut c_void,
     width: c_int,
     height: c_int,
-    hw_active: c_int,
+    pix_fmt: c_int,
+    byte_len: c_int,
     out_ptr: *mut *mut u8,
-    out_stride: *mut c_int,
 ) -> c_int;
 
-type CommitCallback =
-    extern "C" fn(user_ctx: *mut c_void, width: c_int, height: c_int, hw_active: c_int);
+type CommitCallback = extern "C" fn(
+    user_ctx: *mut c_void,
+    width: c_int,
+    height: c_int,
+    pix_fmt: c_int,
+    hw_active: c_int,
+    is_bt709: c_int,
+    full_range: c_int,
+);
 
 extern "C" {
     fn rm_ffmpeg_init(err_buf: *mut c_char, err_len: c_int) -> c_int;
@@ -59,8 +68,88 @@ pub fn verify_ffmpeg_runtime() -> AppResult<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelLayout {
+    Nv12,
+    I420,
+    Rgba,
+}
+
+impl PixelLayout {
+    fn from_ffi(code: c_int) -> Self {
+        match code {
+            RM_PIX_NV12 => Self::Nv12,
+            RM_PIX_I420 => Self::I420,
+            _ => Self::Rgba,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nv12 => "NV12",
+            Self::I420 => "I420",
+            Self::Rgba => "RGBA",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoFrameBuffer {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub layout: PixelLayout,
+    pub is_bt709: bool,
+    pub full_range: bool,
+}
+
+impl VideoFrameBuffer {
+    pub fn expected_byte_len(width: u32, height: u32, layout: PixelLayout) -> usize {
+        let w = width as usize;
+        let h = height as usize;
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        match layout {
+            PixelLayout::Nv12 => w * h + (cw * 2) * ch,
+            PixelLayout::I420 => w * h + cw * ch * 2,
+            PixelLayout::Rgba => w * h * 4,
+        }
+    }
+
+    pub fn chroma_dims(&self) -> (u32, u32) {
+        (self.width.div_ceil(2), self.height.div_ceil(2))
+    }
+
+    pub fn y_plane(&self) -> &[u8] {
+        let y_len = self.width as usize * self.height as usize;
+        &self.data[..y_len.min(self.data.len())]
+    }
+
+    /// Returns `(u_or_uv_slice, optional_v_slice)` depending on NV12 vs I420 layout.
+    pub fn chroma_planes(&self) -> (&[u8], Option<&[u8]>) {
+        let y_len = self.width as usize * self.height as usize;
+        let (cw, ch) = self.chroma_dims();
+        let cw = cw as usize;
+        let ch = ch as usize;
+        match self.layout {
+            PixelLayout::Nv12 => {
+                let uv_len = cw * 2 * ch;
+                let end = (y_len + uv_len).min(self.data.len());
+                (&self.data[y_len.min(end)..end], None)
+            }
+            PixelLayout::I420 => {
+                let plane_len = cw * ch;
+                let u_end = (y_len + plane_len).min(self.data.len());
+                let v_end = (u_end + plane_len).min(self.data.len());
+                (&self.data[y_len.min(u_end)..u_end], Some(&self.data[u_end..v_end]))
+            }
+            PixelLayout::Rgba => (&[], None),
+        }
+    }
+}
+
 pub struct DecodedFrame {
-    pub image: Arc<ColorImage>,
+    pub frame: Arc<VideoFrameBuffer>,
     pub width: u32,
     pub height: u32,
     pub seq: u64,
@@ -68,15 +157,15 @@ pub struct DecodedFrame {
     pub backend_label: &'static str,
 }
 
-/// Latest-frame exchange with bounded zero-allocation `Arc<ColorImage>` buffer recycling.
-/// Older unrendered frames are dropped immediately and GPU-finished buffers return for reuse.
+/// Latest-frame exchange with bounded zero-allocation `Vec<u8>` buffer recycling.
+/// Older unrendered frames are dropped immediately and GPU-uploaded buffers return for reuse.
 pub struct LatestFrameSlot {
     inner: Mutex<LatestSlotInner>,
 }
 
 struct LatestSlotInner {
     ready: Option<DecodedFrame>,
-    spares: Vec<ColorImage>,
+    spares: Vec<Vec<u8>>,
     next_seq: u64,
 }
 
@@ -98,36 +187,30 @@ impl LatestFrameSlot {
         }
     }
 
-    pub fn return_spare(&self, img: ColorImage) {
+    pub fn return_spare(&self, buf: Vec<u8>) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.spares.len() < MAX_SPARE_FRAMES {
-            guard.spares.push(img);
+            guard.spares.push(buf);
         }
     }
 
-    pub fn take_spare_or_alloc(&self, width: usize, height: usize) -> ColorImage {
-        let matched = {
+    pub fn take_spare_or_alloc(&self, byte_len: usize) -> Vec<u8> {
+        let reused = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let idx = guard
-                .spares
-                .iter()
-                .rposition(|img| img.resolution() == [width, height]);
-            match idx {
-                Some(i) => Some(guard.spares.swap_remove(i)),
-                None => {
-                    guard.spares.clear();
-                    None
-                }
-            }
+            guard.spares.pop()
         };
-        matched.unwrap_or_else(|| ColorImage::filled([width, height], Color32::BLACK))
+        match reused {
+            Some(mut buf) => {
+                buf.resize(byte_len, 0);
+                buf
+            }
+            None => vec![0u8; byte_len],
+        }
     }
 
     pub fn publish(
         &self,
-        image: ColorImage,
-        width: u32,
-        height: u32,
+        frame: VideoFrameBuffer,
         decode_latency_ms: f32,
         backend_label: &'static str,
     ) {
@@ -136,14 +219,16 @@ impl LatestFrameSlot {
         guard.next_seq += 1;
 
         if let Some(dropped) = guard.ready.take() {
-            if let Ok(unwrapped) = Arc::try_unwrap(dropped.image) {
+            if let Ok(unwrapped) = Arc::try_unwrap(dropped.frame) {
                 if guard.spares.len() < MAX_SPARE_FRAMES {
-                    guard.spares.push(unwrapped);
+                    guard.spares.push(unwrapped.data);
                 }
             }
         }
+        let width = frame.width;
+        let height = frame.height;
         guard.ready = Some(DecodedFrame {
-            image: Arc::new(image),
+            frame: Arc::new(frame),
             width,
             height,
             seq,
@@ -152,11 +237,11 @@ impl LatestFrameSlot {
         });
     }
 
-    /// Pops the latest frame if its sequence exceeds `last_seq`, returning finished allocations for reuse.
+    /// Pops the latest frame if its sequence exceeds `last_seq`, returning finished buffers for reuse.
     pub fn take_if_newer(
         &self,
         last_seq: u64,
-        recycle: Option<ColorImage>,
+        recycle: Option<Vec<u8>>,
     ) -> Option<DecodedFrame> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buf) = recycle {
@@ -182,7 +267,7 @@ impl Default for LatestFrameSlot {
 struct BridgeCallbackState {
     slot: Arc<LatestFrameSlot>,
     egui_ctx: egui::Context,
-    staging: Option<ColorImage>,
+    staging: Option<Vec<u8>>,
     packet_recv_at: Instant,
     hw_type: c_int,
     on_frame_metrics: Box<dyn FnMut(u32, u32, f32, &'static str)>,
@@ -192,28 +277,28 @@ extern "C" fn on_alloc_frame(
     user_ctx: *mut c_void,
     width: c_int,
     height: c_int,
-    _hw_active: c_int,
+    _pix_fmt: c_int,
+    byte_len: c_int,
     out_ptr: *mut *mut u8,
-    out_stride: *mut c_int,
 ) -> c_int {
-    if user_ctx.is_null() || width <= 0 || height <= 0 {
+    if user_ctx.is_null() || width <= 0 || height <= 0 || byte_len <= 0 {
         return -1;
     }
     let state = unsafe { &mut *(user_ctx as *mut BridgeCallbackState) };
-    let w = width as usize;
-    let h = height as usize;
+    let need = byte_len as usize;
 
-    let mut img = match state.staging.take() {
-        Some(existing) if existing.resolution() == [w, h] => existing,
-        _ => state.slot.take_spare_or_alloc(w, h),
+    let mut buf = match state.staging.take() {
+        Some(mut existing) => {
+            existing.resize(need, 0);
+            existing
+        }
+        None => state.slot.take_spare_or_alloc(need),
     };
 
-    // SAFETY: `Color32` is #[repr(C)] over `[u8; 4]`, so `pixels_mut` is contiguous RGBA bytes.
     unsafe {
-        *out_ptr = img.pixels_mut().as_mut_ptr() as *mut u8;
-        *out_stride = (w * 4) as c_int;
+        *out_ptr = buf.as_mut_ptr();
     }
-    state.staging = Some(img);
+    state.staging = Some(buf);
     0
 }
 
@@ -221,15 +306,19 @@ extern "C" fn on_commit_frame(
     user_ctx: *mut c_void,
     width: c_int,
     height: c_int,
+    pix_fmt: c_int,
     hw_active: c_int,
+    is_bt709: c_int,
+    full_range: c_int,
 ) {
     if user_ctx.is_null() {
         return;
     }
     let state = unsafe { &mut *(user_ctx as *mut BridgeCallbackState) };
-    let Some(img) = state.staging.take() else {
+    let Some(data) = state.staging.take() else {
         return;
     };
+    let layout = PixelLayout::from_ffi(pix_fmt);
     let latency_ms = state.packet_recv_at.elapsed().as_secs_f32() * 1000.0;
     let backend = match (hw_active != 0, state.hw_type) {
         (true, 7) => "Hardware (D3D11VA)",
@@ -238,10 +327,21 @@ extern "C" fn on_commit_frame(
         (false, _) => "Software (FFmpeg)",
     };
 
-    (state.on_frame_metrics)(width as u32, height as u32, latency_ms, backend);
-    state
-        .slot
-        .publish(img, width as u32, height as u32, latency_ms, backend);
+    let w = width as u32;
+    let h = height as u32;
+    (state.on_frame_metrics)(w, h, latency_ms, backend);
+    state.slot.publish(
+        VideoFrameBuffer {
+            data,
+            width: w,
+            height: h,
+            layout,
+            is_bt709: is_bt709 != 0,
+            full_range: full_range != 0,
+        },
+        latency_ms,
+        backend,
+    );
     state.egui_ctx.request_repaint();
 }
 

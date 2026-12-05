@@ -242,29 +242,54 @@ impl AndroidDeviceInfo {
         }
     }
 
+    pub fn next_alternate_transport(
+        &self,
+        current: ConnectionType,
+    ) -> Option<(&'static str, &str, PreferredTransport)> {
+        let candidates: [(&'static str, Option<&str>, ConnectionType, PreferredTransport); 3] = [
+            (
+                "Use USB",
+                self.usb_serial.as_deref(),
+                ConnectionType::Usb,
+                PreferredTransport::AutoFastestFirst,
+            ),
+            (
+                "Use Wi-Fi",
+                self.wifi_serial.as_deref(),
+                ConnectionType::Wifi,
+                PreferredTransport::WifiFirst,
+            ),
+            (
+                "Use BT PAN",
+                self.bt_pan_serial.as_deref(),
+                ConnectionType::BluetoothPan,
+                PreferredTransport::BluetoothPanFirst,
+            ),
+        ];
+        candidates
+            .into_iter()
+            .find_map(|(label, serial, kind, prio)| {
+                (kind != current)
+                    .then_some(serial)
+                    .flatten()
+                    .map(|s| (label, s, prio))
+            })
+    }
+
     pub fn transport_label(&self) -> String {
-        let mut parts = Vec::with_capacity(3);
-        if self.usb_serial.is_some() {
-            if let Some(rtt) = self.usb_rtt_ms {
-                parts.push(format!("USB ({rtt:.0}ms)"));
-            } else {
-                parts.push("USB".into());
-            }
-        }
-        if self.wifi_serial.is_some() {
-            if let Some(rtt) = self.wifi_rtt_ms {
-                parts.push(format!("Wi-Fi ({rtt:.0}ms)"));
-            } else {
-                parts.push("Wi-Fi".into());
-            }
-        }
-        if self.bt_pan_serial.is_some() {
-            if let Some(rtt) = self.bt_pan_rtt_ms {
-                parts.push(format!("BT PAN ({rtt:.0}ms)"));
-            } else {
-                parts.push("BT PAN".into());
-            }
-        }
+        let links = [
+            ("USB", self.usb_serial.is_some(), self.usb_rtt_ms),
+            ("Wi-Fi", self.wifi_serial.is_some(), self.wifi_rtt_ms),
+            ("BT PAN", self.bt_pan_serial.is_some(), self.bt_pan_rtt_ms),
+        ];
+        let parts: Vec<String> = links
+            .into_iter()
+            .filter(|(_, active, _)| *active)
+            .map(|(name, _, rtt)| match rtt {
+                Some(ms) => format!("{name} ({ms:.0}ms)"),
+                None => name.to_string(),
+            })
+            .collect();
         if parts.is_empty() {
             self.connection_type.label().into()
         } else {

@@ -1,0 +1,684 @@
+use super::theme::{action_cursor, panel_card_frame, primary_button, Palette};
+use super::{AchlysSyncApp, StageMode};
+use crate::adb::read_windows_clipboard_utf8;
+use crate::input::{compute_content_rect, NavAction};
+use crate::state::session::{SessionPhase, SessionSnapshot};
+use eframe::egui;
+use std::time::Duration;
+
+impl AchlysSyncApp {
+    pub(super) fn render_mirror_viewer(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+        session_snap: &SessionSnapshot,
+        show_clean_stage: bool,
+    ) {
+        match &session_snap.phase {
+            SessionPhase::Active => {
+                if !show_clean_stage {
+                    egui::Panel::bottom("viewer_controls")
+                        .frame(
+                            egui::Frame::new()
+                                .fill(pal.panel)
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .stroke(egui::Stroke::new(1.0, pal.border)),
+                        )
+                        .show(ui, |ui| {
+                            self.render_viewer_controls(ui, ctx, pal, session_snap);
+                        });
+                }
+
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(pal.stage)
+                            .inner_margin(egui::Margin::same(if show_clean_stage { 0 } else { 8 })),
+                    )
+                    .show(ui, |ui| {
+                        let avail = ui.available_rect_before_wrap();
+                        let aw = session_snap.metrics.video_width;
+                        let ah = session_snap.metrics.video_height;
+
+                        let exit_bar_hovered = if show_clean_stage {
+                            self.render_stage_hover_overlay(ctx, pal, avail, aw, ah)
+                        } else {
+                            false
+                        };
+
+                        if self.privacy_shield {
+                            self.render_privacy_shield_overlay(ui, ctx, pal, show_clean_stage, aw, ah);
+                        } else if self.yuv_video_view.has_frame() && aw > 0 && ah > 0 {
+                            let content = compute_content_rect(avail, aw, ah);
+                            let content_egui = content.to_egui_rect();
+                            let slot = self.session.latest_frame_slot();
+                            ui.painter()
+                                .add(self.yuv_video_view.paint_callback(content_egui, slot));
+
+                            let response = ui.interact(
+                                content_egui,
+                                ui.scope_id().with("mirror_surface"),
+                                egui::Sense::click_and_drag(),
+                            );
+                            if response.hovered() && !exit_bar_hovered {
+                                ctx.set_cursor_icon(if self.input_locked {
+                                    egui::CursorIcon::Default
+                                } else {
+                                    egui::CursorIcon::PointingHand
+                                });
+                            }
+                            if !exit_bar_hovered {
+                                if let Some(ref mut ctrl) = self.input_controller {
+                                    ctrl.handle_viewer_input(ui, &response, content, aw, ah);
+                                }
+                            }
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Waiting for first video keyframe...")
+                                        .size(14.0)
+                                        .color(pal.text_secondary),
+                                );
+                            });
+                        }
+                    });
+            }
+            SessionPhase::Starting(stage) => {
+                ui.centered_and_justified(|ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.spinner();
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new(stage).size(14.0).color(pal.text_primary));
+                    });
+                });
+            }
+            SessionPhase::Stopping => {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        egui::RichText::new("Closing mirroring session and cleaning up server...")
+                            .size(14.0)
+                            .color(pal.text_secondary),
+                    );
+                });
+            }
+            SessionPhase::Error(err_msg) => {
+                self.render_session_error_state(ui, ctx, pal, err_msg);
+            }
+            SessionPhase::Idle => {
+                self.render_session_idle_state(ui, ctx, pal);
+            }
+        }
+    }
+
+    fn render_stage_hover_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &Palette,
+        avail: egui::Rect,
+        aw: u32,
+        ah: u32,
+    ) -> bool {
+        let top_right_zone = egui::Rect::from_min_max(
+            egui::pos2((avail.max.x - 440.0).max(avail.min.x), avail.min.y),
+            egui::pos2(avail.max.x, avail.min.y + 58.0),
+        );
+        let hover_top_right = ctx.input(|i| {
+            i.pointer
+                .hover_pos()
+                .is_some_and(|p| top_right_zone.contains(p))
+        });
+        let intro_visible = self.stage_mode_entered_at.elapsed() < Duration::from_secs(3);
+        if intro_visible {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if !(hover_top_right || intro_visible) {
+            return false;
+        }
+
+        let area_resp = egui::Area::new(egui::Id::unique("stream_mode_exit_overlay"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 10.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(pal.panel)
+                    .stroke(egui::Stroke::new(1.5, pal.accent_focus))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if self.input_locked {
+                                ui.label(
+                                    egui::RichText::new("Input Locked")
+                                        .size(11.5)
+                                        .color(pal.status_warn),
+                                );
+                            }
+                            if self.privacy_shield {
+                                ui.label(
+                                    egui::RichText::new("Privacy On")
+                                        .size(11.5)
+                                        .color(pal.status_warn),
+                                );
+                            }
+                            if self.stage_mode == StageMode::StreamWindow {
+                                if ui
+                                    .button("To Back")
+                                    .on_hover_text(
+                                        "Move mirror window behind other apps (not taskbar-minimized) so OBS Window Capture keeps running live (Ctrl+Shift+H)",
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.trigger_background_obs_mode(ctx, aw, ah);
+                                }
+                                if ui
+                                    .button("Minimize")
+                                    .on_hover_text(
+                                        "Taskbar-minimize window (audio keeps running; use To Back instead if you need OBS video capture while hidden)",
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                                }
+                                if ui
+                                    .button("Full (F11)")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.set_stage_mode(ctx, StageMode::Fullscreen, aw, ah);
+                                }
+                            } else if self.stage_mode == StageMode::Fullscreen
+                                && ui
+                                    .button("Window (F10)")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                            {
+                                self.set_stage_mode(ctx, StageMode::StreamWindow, aw, ah);
+                            }
+
+                            let exit_label = match self.stage_mode {
+                                StageMode::StreamWindow => "Exit (F10 / Esc)",
+                                StageMode::Fullscreen => "Exit (F11 / Esc)",
+                                StageMode::Normal => "Back",
+                            };
+                            let exit_btn = egui::Button::new(
+                                egui::RichText::new(exit_label)
+                                    .size(12.0)
+                                    .color(pal.accent_text),
+                            )
+                            .fill(pal.accent);
+                            if ui
+                                .add(exit_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.set_stage_mode(ctx, StageMode::Normal, aw, ah);
+                            }
+                        });
+                    });
+            });
+
+        area_resp.response.contains_pointer()
+    }
+
+    fn render_privacy_shield_overlay(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+        show_clean_stage: bool,
+        aw: u32,
+        ah: u32,
+    ) {
+        ui.centered_and_justified(|ui| {
+            panel_card_frame(pal, pal.accent_focus, 1.5, 24).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("Stream Privacy Shield Active")
+                            .size(16.0)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Phone screen is hidden in viewer while audio & connection remain live.\nPress Ctrl+Shift+B to resume video.",
+                        )
+                        .size(12.5)
+                        .color(pal.text_secondary),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Resume Video")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.privacy_shield = false;
+                        }
+                        if show_clean_stage
+                            && ui
+                                .button("Back to Dashboard (Esc)")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            self.set_stage_mode(ctx, StageMode::Normal, aw, ah);
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    fn render_session_error_state(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+        err_msg: &str,
+    ) {
+        ui.centered_and_justified(|ui| {
+            panel_card_frame(pal, pal.status_err, 1.0, 20).show(ui, |ui| {
+                ui.set_max_width(440.0);
+                ui.colored_label(
+                    pal.status_err,
+                    egui::RichText::new("Mirroring session stopped with an error")
+                        .size(16.0)
+                        .strong(),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(err_msg)
+                        .size(13.0)
+                        .color(pal.text_primary),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if self.discovery.active_device.is_some()
+                        && ui
+                            .add(primary_button("Reconnect", pal))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        self.session.clear_error_to_idle();
+                        self.start_mirroring_active_device(ctx);
+                    }
+                    if ui
+                        .button("Dismiss")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.session.clear_error_to_idle();
+                    }
+                });
+            });
+        });
+    }
+
+    fn render_session_idle_state(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+    ) {
+        ui.centered_and_justified(|ui| {
+            panel_card_frame(pal, pal.border, 1.0, 22).show(ui, |ui| {
+                ui.set_max_width(440.0);
+                if let Some(ref dev) = self.discovery.active_device {
+                    ui.label(
+                        egui::RichText::new(format!("Ready to sync {}", dev.name))
+                            .size(17.0)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} ({}) | {} | Target {} FPS",
+                            dev.model,
+                            dev.transport_label(),
+                            self.settings.resolution.label(),
+                            self.settings.fps,
+                        ))
+                        .size(13.0)
+                        .color(pal.text_secondary),
+                    );
+                    ui.add_space(14.0);
+                    let can_start = self.startup_warnings.is_empty();
+                    let resp = action_cursor(
+                        ui.add_enabled(can_start, primary_button("Start Mirroring", pal)),
+                        can_start,
+                    );
+                    if resp.clicked() {
+                        self.start_mirroring_active_device(ctx);
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("Connect an Android device to start")
+                            .size(16.0)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Plug in via USB with USB Debugging enabled, or turn on Wireless Debugging to connect without typing any IP.",
+                        )
+                        .size(13.0)
+                        .color(pal.text_secondary),
+                    );
+                }
+            });
+        });
+    }
+
+    fn render_viewer_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+        session_snap: &SessionSnapshot,
+    ) {
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (label, nav) in [
+                    ("Back", NavAction::Back),
+                    ("Home", NavAction::Home),
+                    ("Recent", NavAction::RecentApps),
+                    ("Rotate", NavAction::Rotate),
+                ] {
+                    if ui
+                        .button(label)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        if let Some(ref ctrl) = self.input_controller {
+                            ctrl.trigger_nav(nav);
+                        }
+                    }
+                }
+
+                ui.separator();
+
+                if ui
+                    .checkbox(&mut self.touch_simulation, "Touch drag")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .changed()
+                {
+                    if let Some(ref mut ctrl) = self.input_controller {
+                        ctrl.set_touch_simulation(self.touch_simulation);
+                    }
+                }
+
+                if ui
+                    .selectable_label(self.input_locked, "Lock Input")
+                    .on_hover_text("View-only mode so clicks never hit Android (Ctrl+Shift+L)")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.input_locked = !self.input_locked;
+                    if let Some(ref mut ctrl) = self.input_controller {
+                        ctrl.set_input_locked(self.input_locked);
+                    }
+                }
+
+                if ui
+                    .selectable_label(self.privacy_shield, "Privacy")
+                    .on_hover_text("Hide viewer screen instantly during OTP/password entry (Ctrl+Shift+B)")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.privacy_shield = !self.privacy_shield;
+                }
+
+                let screen_btn_label = if self.phone_screen_off {
+                    "Phone: Off"
+                } else {
+                    "Phone: On"
+                };
+                if ui
+                    .selectable_label(self.phone_screen_off, screen_btn_label)
+                    .on_hover_text(
+                        "Turn off physical Android panel to save battery & reduce heat while streaming",
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    let next_power_on = self.phone_screen_off;
+                    if let Some(ref ctrl) = self.input_controller {
+                        ctrl.trigger_display_power(next_power_on);
+                    }
+                    self.phone_screen_off = !self.phone_screen_off;
+                }
+
+                if ui
+                    .button("Reset Video")
+                    .on_hover_text("Request an immediate fresh IDR keyframe if video glitches")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    if let Some(ref ctrl) = self.input_controller {
+                        ctrl.trigger_reset_video();
+                    }
+                }
+
+                if ui
+                    .button("Paste Clip")
+                    .on_hover_text("Paste current Windows clipboard text into Android (Ctrl+Shift+V)")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    if let Some(text) = read_windows_clipboard_utf8() {
+                        if let Some(ref ctrl) = self.input_controller {
+                            ctrl.trigger_set_clipboard(text, true);
+                        }
+                    }
+                }
+
+                let vw = session_snap.metrics.video_width;
+                let vh = session_snap.metrics.video_height;
+
+                if ui
+                    .button("Stream Mode (F10)")
+                    .on_hover_text(
+                        "Clean windowed mirror without sidebar/controls for OBS (Exit: F10, Esc, Ctrl+Shift+S)",
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.set_stage_mode(ctx, StageMode::StreamWindow, vw, vh);
+                }
+
+                if ui
+                    .button("To Back (Ctrl+Shift+H)")
+                    .on_hover_text(
+                        "OBS Background Mode: place clean mirror window behind other apps (not taskbar-minimized) so OBS Window Capture stays 100% live; click taskbar icon to bring back",
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.trigger_background_obs_mode(ctx, vw, vh);
+                }
+
+                if ui
+                    .button("Fullscreen (F11)")
+                    .on_hover_text(
+                        "Borderless fullscreen mirror without title bar or close buttons (Exit: F11, Esc, Ctrl+Shift+F, or hover top-right)",
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.set_stage_mode(ctx, StageMode::Fullscreen, vw, vh);
+                }
+
+                if vw > 0
+                    && vh > 0
+                    && ui
+                        .button("Fit Window")
+                        .on_hover_text("Resize window cleanly to phone aspect ratio")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                {
+                    self.fit_window_to_aspect(ctx, vw, vh);
+                }
+
+                if let Some((btn_label, target_serial, next_prio)) =
+                    self.discovery.active_device.as_ref().and_then(|dev| {
+                        dev.has_dual_transport()
+                            .then(|| dev.next_alternate_transport(session_snap.metrics.transport_type))
+                            .flatten()
+                            .map(|(lbl, s, prio)| (lbl, s.to_string(), prio))
+                    })
+                {
+                    ui.separator();
+                    if ui
+                        .button(btn_label)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.settings.transport_priority = next_prio;
+                        self.persist_settings();
+                        self.session.switch_transport(target_serial);
+                    }
+                }
+
+                ui.separator();
+
+                let audio_toggle_label = if self.settings.audio_enabled {
+                    "Audio: On"
+                } else {
+                    "Audio: Off"
+                };
+                if ui
+                    .selectable_label(self.settings.audio_enabled, audio_toggle_label)
+                    .on_hover_text("Toggle live Android audio forwarding (Android 11+)")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.settings.audio_enabled = !self.settings.audio_enabled;
+                    if self.settings.audio_enabled {
+                        self.settings.audio_muted = false;
+                    }
+                    self.persist_settings();
+                    self.session.reload_settings(self.settings.clone());
+                }
+
+                if self.settings.audio_enabled {
+                    let mute_label = if self.settings.audio_muted {
+                        "Unmute"
+                    } else {
+                        "Mute"
+                    };
+                    if ui
+                        .button(mute_label)
+                        .on_hover_text("Mute/unmute stream audio (Ctrl+M)")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.settings.audio_muted = !self.settings.audio_muted;
+                        self.session.set_audio_muted(self.settings.audio_muted);
+                        self.persist_settings();
+                    }
+
+                    let vol_resp = ui.add(
+                        egui::Slider::new(&mut self.settings.audio_volume, 0.0..=1.0)
+                            .text("Vol")
+                            .show_value(true),
+                    );
+                    if vol_resp.changed() {
+                        self.session.set_audio_volume(self.settings.audio_volume);
+                    }
+                    if vol_resp.drag_stopped() {
+                        self.persist_settings();
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+            render_telemetry_footer(ui, pal, self.settings.audio_enabled, session_snap);
+        });
+    }
+}
+
+fn render_telemetry_footer(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    audio_enabled: bool,
+    session_snap: &SessionSnapshot,
+) {
+    let audio_status = if !audio_enabled {
+        Some((pal.text_secondary, "Audio off".to_string()))
+    } else if let Some(ref note) = session_snap.metrics.audio_note {
+        Some((pal.status_warn, note.clone()))
+    } else if session_snap.metrics.audio_active {
+        let audio_tag = if session_snap.metrics.multi_link_active {
+            "Audio live (Wi-Fi)"
+        } else {
+            "Audio live"
+        };
+        Some((pal.status_ok, audio_tag.to_string()))
+    } else {
+        None
+    };
+
+    let telemetry = if session_snap.metrics.video_width > 0 {
+        let codec_short = if session_snap.metrics.video_codec_label.contains("265") {
+            "H.265"
+        } else {
+            "H.264"
+        };
+        let link_label = if session_snap.metrics.multi_link_active {
+            "USB Video + Wi-Fi Audio"
+        } else {
+            session_snap.metrics.transport_type.label()
+        };
+        format!(
+            "{}x{} | {:.1} FPS | {:.1} ms | {} | {} | {}",
+            session_snap.metrics.video_width,
+            session_snap.metrics.video_height,
+            session_snap.metrics.fps,
+            session_snap.metrics.decode_latency_ms,
+            codec_short,
+            session_snap.metrics.decoder_backend,
+            link_label,
+        )
+    } else {
+        "Waiting for stream telemetry".into()
+    };
+
+    // Keep telemetry on its own dedicated bottom row so FPS/codec never overlap buttons.
+    let avail_w = ui.available_width();
+    let short_audio = audio_status.as_ref().is_none_or(|(_, s)| s.len() <= 32);
+    if avail_w >= 620.0 && short_audio {
+        ui.horizontal(|ui| {
+            if let Some((col, msg)) = &audio_status {
+                ui.label(egui::RichText::new(msg).size(11.5).color(*col));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(&telemetry)
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                );
+            });
+        });
+    } else {
+        ui.vertical(|ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&telemetry)
+                        .size(12.0)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+            if let Some((col, msg)) = &audio_status {
+                ui.add(egui::Label::new(egui::RichText::new(msg).size(11.5).color(*col)).wrap());
+            }
+        });
+    }
+}

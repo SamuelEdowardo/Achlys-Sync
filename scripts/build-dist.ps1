@@ -53,7 +53,14 @@ foreach ($dll in $FfmpegRuntimeDlls) {
 Copy-Item "$Root\resources\ffmpeg\LICENSE" "$DistRoot\resources\ffmpeg\" -Force
 Copy-Item "$Root\resources\ffmpeg\README.txt" "$DistRoot\resources\ffmpeg\" -Force
 
-$ZipPath = Join-Path $Root "dist\Achlys-Sync-0.2.5-win64-portable.zip"
+$CargoToml = Get-Content (Join-Path $Root "Cargo.toml") -Raw
+$VersionMatch = [regex]::Match($CargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+if (-not $VersionMatch.Success) {
+    throw "Could not parse package version from Cargo.toml"
+}
+$AppVersion = $VersionMatch.Groups[1].Value
+
+$ZipPath = Join-Path $Root "dist\Achlys-Sync-$AppVersion-win64-portable.zip"
 if (Test-Path $ZipPath) {
     Remove-Item $ZipPath -Force
 }

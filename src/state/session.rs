@@ -268,7 +268,7 @@ impl SessionManager {
 
         // Wait briefly for deterministic server/socket cleanup without hanging the GUI thread.
         let handle = active.coordinator_task;
-        let _ = self.runtime.block_on(async {
+        self.runtime.block_on(async {
             if tokio::time::timeout(Duration::from_secs(2), handle)
                 .await
                 .is_err()
@@ -452,7 +452,7 @@ async fn run_session_lifecycle(
                     Cancelled,
                     Switch(String),
                     Reload(MirrorSettings),
-                    Ready(Result<crate::mirror::server::ServerStreams, AppError>),
+                    Ready(Box<Result<crate::mirror::server::ServerStreams, AppError>>),
                 }
                 let offload_init = tokio::select! {
                     biased;
@@ -462,7 +462,7 @@ async fn run_session_lifecycle(
                         Some(SessionCommand::ReloadSettings(s)) => OffloadInit::Reload(s),
                         None => OffloadInit::Cancelled,
                     },
-                    res = launch_server(&adb, &audio_cfg) => OffloadInit::Ready(res),
+                    res = launch_server(&adb, &audio_cfg) => OffloadInit::Ready(Box::new(res)),
                 };
                 match offload_init {
                     OffloadInit::Cancelled => {
@@ -481,25 +481,27 @@ async fn run_session_lifecycle(
                         failover_attempted = false;
                         continue;
                     }
-                    OffloadInit::Ready(Ok(audio_streams)) => {
-                        info!(
-                            "Dual-Link Offload active: Video+Control on USB ({}), Audio on Wi-Fi ({})",
-                            current_serial, wifi_serial
-                        );
-                        companion_handle = Some(audio_streams.handle);
-                        audio_sock = audio_streams.audio;
-                        active_audio_transport = Some(ConnectionType::Wifi);
-                        multi_link_active = audio_sock.is_some();
-                    }
-                    OffloadInit::Ready(Err(err)) => {
-                        warn!(
-                            "Wi-Fi audio offload failed ({}); falling back to single-link USB audio",
-                            err
-                        );
-                        server_handle.shutdown().await;
-                        skip_offload_once = true;
-                        continue;
-                    }
+                    OffloadInit::Ready(boxed_res) => match *boxed_res {
+                        Ok(audio_streams) => {
+                            info!(
+                                "Dual-Link Offload active: Video+Control on USB ({}), Audio on Wi-Fi ({})",
+                                current_serial, wifi_serial
+                            );
+                            companion_handle = Some(audio_streams.handle);
+                            audio_sock = audio_streams.audio;
+                            active_audio_transport = Some(ConnectionType::Wifi);
+                            multi_link_active = audio_sock.is_some();
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Wi-Fi audio offload failed ({}); falling back to single-link USB audio",
+                                err
+                            );
+                            server_handle.shutdown().await;
+                            skip_offload_once = true;
+                            continue;
+                        }
+                    },
                 }
             }
         }

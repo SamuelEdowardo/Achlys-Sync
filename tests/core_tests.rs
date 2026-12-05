@@ -5,8 +5,8 @@ use achlys_sync::adb::connection::{
 use achlys_sync::adb::discovery::{
     group_logical_devices, parse_adb_devices_output, parse_adb_devices_with_bt_pan,
     parse_adb_mdns_services, parse_android_bt_pan_ip, parse_android_wlan_ip, parse_wm_size,
-    query_windows_bluetooth_devices, ConnectionType, DeviceAuthState, MdnsServiceKind,
-    PreferredTransport,
+    query_windows_bluetooth_devices, AndroidDeviceInfo, ConnectionType, DeviceAuthState,
+    MdnsServiceKind, PreferredTransport,
 };
 use achlys_sync::input::controller::{
     compute_content_rect, map_egui_key_to_android, map_egui_modifiers_to_android,
@@ -388,6 +388,35 @@ R58N1234ABC        device model:SM_A546E
     assert_eq!(
         groups[0].select_transport(PreferredTransport::BluetoothPanFirst),
         Some(("192.168.44.1:5555", ConnectionType::BluetoothPan))
+    );
+    let dev = AndroidDeviceInfo {
+        hardware_serial: "R58N1234ABC".into(),
+        serial: "R58N1234ABC".into(),
+        name: "Galaxy A54".into(),
+        model: "SM-A546E".into(),
+        android_version: "14".into(),
+        connection_type: ConnectionType::Usb,
+        auth_state: DeviceAuthState::Authorized,
+        resolution: Some((1080, 2340)),
+        usb_serial: Some("R58N1234ABC".into()),
+        wifi_serial: Some("192.168.1.42:5555".into()),
+        bt_pan_serial: Some("192.168.44.1:5555".into()),
+        usb_rtt_ms: Some(1.2),
+        wifi_rtt_ms: Some(6.4),
+        bt_pan_rtt_ms: None,
+    };
+    assert_eq!(dev.transport_label(), "USB (1ms) + Wi-Fi (6ms) + BT PAN");
+    assert_eq!(
+        dev.next_alternate_transport(ConnectionType::Usb),
+        Some(("Use Wi-Fi", "192.168.1.42:5555", PreferredTransport::WifiFirst))
+    );
+    assert_eq!(
+        dev.next_alternate_transport(ConnectionType::Wifi),
+        Some(("Use USB", "R58N1234ABC", PreferredTransport::AutoFastestFirst))
+    );
+    assert_eq!(
+        dev.next_alternate_transport(ConnectionType::BluetoothPan),
+        Some(("Use USB", "R58N1234ABC", PreferredTransport::AutoFastestFirst))
     );
     let _legacy = parse_adb_devices_output("R58N1234ABC device");
 }

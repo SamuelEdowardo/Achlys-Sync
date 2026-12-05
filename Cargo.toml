@@ -1,6 +1,6 @@
 [package]
 name = "achlys-sync"
-version = "0.2.5"
+version = "0.3.0"
 edition = "2021"
 description = "Achlys Sync - Native Windows desktop application for low-latency Android screen mirroring and USB/Wi-Fi sync"
 license = "GPL-3.0-or-later"

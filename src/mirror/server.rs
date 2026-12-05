@@ -337,10 +337,10 @@ async fn connect_first_forward_socket(local_port: u16, label: &str) -> AppResult
     for _ in 0..80 {
         if let Ok(mut sock) = TcpStream::connect(("127.0.0.1", local_port)).await {
             let mut dummy = [0u8; 1];
-            match tokio::time::timeout(Duration::from_millis(250), sock.read_exact(&mut dummy)).await
+            if let Ok(Ok(1)) =
+                tokio::time::timeout(Duration::from_millis(250), sock.read_exact(&mut dummy)).await
             {
-                Ok(Ok(1)) => return Ok(sock),
-                _ => {}
+                return Ok(sock);
             }
         }
         tokio::time::sleep(Duration::from_millis(80)).await;

@@ -1,12 +1,12 @@
-# Achlys Sync (v0.2.5)
+# Achlys Sync (v0.3.0)
 
 Native Windows 10/11 (x86_64) desktop application for low-latency Android screen mirroring (up to 120 FPS / H.264 & H.265 with OpenGL YUV/NV12 GPU shader rendering), mouse/keyboard control, selectable Windows audio output, streamer controls, and Tri-Link USB + Wi-Fi + Bluetooth sync. Fully offline with zero cloud dependencies.
 
 ## Quick Start for Users
 
 1. **Install or Extract:**
-   - **Installer:** Run `Achlys-Sync-Setup-0.2.5.exe` (no administrator privileges required) and launch **Achlys Sync** from the Start Menu or Desktop shortcut.
-   - **Portable:** Extract `Achlys-Sync-0.2.5-win64-portable.zip` and double-click `AchlysSync.exe`.
+   - **Installer:** Run `Achlys-Sync-Setup-0.3.0.exe` (no administrator privileges required) and launch **Achlys Sync** from the Start Menu or Desktop shortcut.
+   - **Portable:** Extract `Achlys-Sync-0.3.0-win64-portable.zip` and double-click `AchlysSync.exe`.
 2. **Connect Your Android Device (Android 10+):**
    - **USB:** Enable *USB Debugging* in Android Developer Options, plug in your USB cable, and tap **Allow** on the RSA debugging prompt.
    - **Tri-Link USB + Wi-Fi + Bluetooth (No IP Needed):** Plug in via USB and click **Combine USB + Wi-Fi (+BT)**. Achlys Sync detects Wi-Fi and active Bluetooth PAN tethering automatically. When both USB and Wi-Fi are connected, **Dual-Link Offload** keeps Video + Control on USB while offloading Audio to Wi-Fi concurrently, with automatic link failover if a link drops.
@@ -16,7 +16,8 @@ Native Windows 10/11 (x86_64) desktop application for low-latency Android screen
 ## Project Structure
 
 - `src/main.rs` : Application entry point, logging (`tracing`), Tokio runtime, embedded Achlys Sync icon, and `eframe` window
-- `src/app.rs` : `egui`/`eframe` desktop UI (Header, Tri-Link USB + Wi-Fi + Bluetooth Panel, Mirror Viewer with Streamer toolbar, Settings)
+- `src/app.rs` & `src/app/` : Modular `egui`/`eframe` desktop UI (`theme.rs`, `header.rs`, `devices.rs`, `viewer.rs`, `settings.rs`)
+- `src/win32_window.c` : Native Win32 window Z-order helper (`To Back` / Background Mode for OBS Window Capture)
 - `src/adb/` : ADB client, zero-IP mDNS, Windows Bluetooth API integration (`bt_bridge.c`), BT PAN / Wi-Fi / USB discovery, and RTT latency checks
 - `src/mirror/` : Pinned `scrcpy-server` v5.0.1 launcher (supporting dual-link Video+Control / Audio-only split scopes), binary protocol, H.264/H.265 receiver with PacketPool, FFmpeg hardware/software decoder, and OpenGL YUV/NV12 fragment shader renderer
 - `src/input/` : Aspect-ratio viewer mapping, input lock mode, display power/clipboard/reset controls, and non-blocking mouse/touch/keyboard forwarding

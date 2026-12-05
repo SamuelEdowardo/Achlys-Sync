@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "achlys-sync"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "cc",
  "cpal",

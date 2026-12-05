@@ -27,6 +27,13 @@ enum ActiveView {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageMode {
+    Normal,
+    StreamWindow,
+    Fullscreen,
+}
+
 enum BgEvent {
     DiscoveryDone(Result<DiscoverySnapshot, String>),
     EnableWifiDone(Result<HybridProvisionReport, String>),
@@ -131,8 +138,9 @@ pub struct AchlysSyncApp {
     retired_images: VecDeque<Arc<egui::ColorImage>>,
     input_controller: Option<InputController>,
     touch_simulation: bool,
-    clean_mode: bool,
-    clean_mode_entered_at: Instant,
+    stage_mode: StageMode,
+    stage_mode_entered_at: Instant,
+    saved_normal_inner_size: Option<egui::Vec2>,
     privacy_shield: bool,
     input_locked: bool,
     phone_screen_off: bool,
@@ -219,8 +227,9 @@ impl AchlysSyncApp {
             retired_images: VecDeque::with_capacity(MAX_RETIRED_IMAGES),
             input_controller: None,
             touch_simulation: true,
-            clean_mode: false,
-            clean_mode_entered_at: Instant::now(),
+            stage_mode: StageMode::Normal,
+            stage_mode_entered_at: Instant::now(),
+            saved_normal_inner_size: None,
             privacy_shield: false,
             input_locked: false,
             phone_screen_off: false,
@@ -256,19 +265,47 @@ impl AchlysSyncApp {
         self.applied_fullscreen = active;
     }
 
-    fn enter_stream_mode(&mut self, ctx: &egui::Context) {
-        self.clean_mode = true;
-        self.clean_mode_entered_at = Instant::now();
-        self.sync_stream_mode_fullscreen(ctx, true);
-    }
+    fn set_stage_mode(&mut self, ctx: &egui::Context, next: StageMode, aw: u32, ah: u32) {
+        if self.stage_mode == next {
+            return;
+        }
+        let prev = self.stage_mode;
+        if prev == StageMode::Normal && next == StageMode::StreamWindow {
+            self.saved_normal_inner_size = Some(ctx.content_rect().size());
+        }
+        self.stage_mode = next;
+        if next != StageMode::Normal {
+            self.stage_mode_entered_at = Instant::now();
+        }
+        self.sync_stream_mode_fullscreen(ctx, next == StageMode::Fullscreen);
 
-    fn exit_stream_mode(&mut self, ctx: &egui::Context) {
-        self.clean_mode = false;
-        self.sync_stream_mode_fullscreen(ctx, false);
+        match next {
+            StageMode::StreamWindow => {
+                if aw > 0 && ah > 0 {
+                    self.fit_window_to_aspect_for_mode(ctx, aw, ah, StageMode::StreamWindow);
+                }
+            }
+            StageMode::Normal => {
+                if let Some(sz) = self.saved_normal_inner_size.take() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(sz));
+                }
+            }
+            StageMode::Fullscreen => {}
+        }
     }
 
     fn fit_window_to_aspect(&self, ctx: &egui::Context, aw: u32, ah: u32) {
-        if aw == 0 || ah == 0 || self.clean_mode {
+        self.fit_window_to_aspect_for_mode(ctx, aw, ah, self.stage_mode);
+    }
+
+    fn fit_window_to_aspect_for_mode(
+        &self,
+        ctx: &egui::Context,
+        aw: u32,
+        ah: u32,
+        mode: StageMode,
+    ) {
+        if aw == 0 || ah == 0 || mode == StageMode::Fullscreen {
             return;
         }
         let aspect = aw as f32 / ah as f32;
@@ -278,16 +315,18 @@ impl AchlysSyncApp {
         let max_w = (monitor.x * 0.92).max(640.0);
         let max_h = (monitor.y * 0.90).max(480.0);
 
-        let side_chrome = if self.clean_mode { 0.0 } else { 340.0 };
-        let vert_chrome = if self.clean_mode { 0.0 } else { 96.0 };
-        let stage_pad = if self.clean_mode { 0.0 } else { 16.0 };
+        let is_stream_window = mode == StageMode::StreamWindow;
+        let side_chrome = if is_stream_window { 0.0 } else { 340.0 };
+        let vert_chrome = if is_stream_window { 0.0 } else { 96.0 };
+        let stage_pad = if is_stream_window { 0.0 } else { 16.0 };
+        let min_w = if is_stream_window { 280.0 } else { 480.0 };
 
         let cur_h = ctx.content_rect().height().clamp(520.0, max_h);
         let mut stage_h = (cur_h - vert_chrome - stage_pad).max(360.0);
         let mut stage_w = stage_h * aspect;
 
         if stage_w + side_chrome + stage_pad > max_w {
-            stage_w = (max_w - side_chrome - stage_pad).max(320.0);
+            stage_w = (max_w - side_chrome - stage_pad).max(min_w);
             stage_h = stage_w / aspect;
         }
         if stage_h + vert_chrome + stage_pad > max_h {
@@ -295,7 +334,7 @@ impl AchlysSyncApp {
             stage_w = stage_h * aspect;
         }
 
-        let target_w = (stage_w + side_chrome + stage_pad).clamp(480.0, max_w);
+        let target_w = (stage_w + side_chrome + stage_pad).clamp(min_w, max_w);
         let target_h = (stage_h + vert_chrome + stage_pad).clamp(420.0, max_h);
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
             target_w.round(),
@@ -315,7 +354,9 @@ impl AchlysSyncApp {
             ..Default::default()
         };
 
-        let mut toggle_clean = false;
+        let mut toggle_stream_window = false;
+        let mut toggle_fullscreen = false;
+        let mut exit_stage_to_normal = false;
         let mut exit_settings = false;
         let mut toggle_input_lock = false;
         let mut toggle_privacy = false;
@@ -325,20 +366,26 @@ impl AchlysSyncApp {
 
         ctx.input_mut(|i| {
             if is_active
+                && (i.consume_key(egui::Modifiers::NONE, egui::Key::F10)
+                    || i.consume_key(ctrl_shift, egui::Key::S))
+            {
+                toggle_stream_window = true;
+            }
+            if is_active
                 && (i.consume_key(egui::Modifiers::NONE, egui::Key::F11)
                     || i.consume_key(ctrl_shift, egui::Key::F))
             {
-                toggle_clean = true;
+                toggle_fullscreen = true;
             }
             if self.active_view == ActiveView::Settings
                 && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
             {
                 exit_settings = true;
             } else if is_active
-                && self.clean_mode
+                && self.stage_mode != StageMode::Normal
                 && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
             {
-                toggle_clean = true;
+                exit_stage_to_normal = true;
             }
             if is_active && i.consume_key(ctrl_shift, egui::Key::L) {
                 toggle_input_lock = true;
@@ -357,15 +404,28 @@ impl AchlysSyncApp {
             }
         });
 
+        let vw = session_snap.metrics.video_width;
+        let vh = session_snap.metrics.video_height;
+
         if exit_settings {
             self.active_view = ActiveView::Dashboard;
         }
-        if toggle_clean {
-            if self.clean_mode {
-                self.exit_stream_mode(ctx);
+        if exit_stage_to_normal {
+            self.set_stage_mode(ctx, StageMode::Normal, vw, vh);
+        } else if toggle_fullscreen {
+            let next = if self.stage_mode == StageMode::Fullscreen {
+                StageMode::Normal
             } else {
-                self.enter_stream_mode(ctx);
-            }
+                StageMode::Fullscreen
+            };
+            self.set_stage_mode(ctx, next, vw, vh);
+        } else if toggle_stream_window {
+            let next = if self.stage_mode == StageMode::StreamWindow {
+                StageMode::Normal
+            } else {
+                StageMode::StreamWindow
+            };
+            self.set_stage_mode(ctx, next, vw, vh);
         }
         if toggle_input_lock {
             self.input_locked = !self.input_locked;
@@ -637,7 +697,8 @@ impl AchlysSyncApp {
         self.mirror_texture = None;
         self.active_frame_image = None;
         self.retired_images.clear();
-        self.clean_mode = false;
+        self.stage_mode = StageMode::Normal;
+        self.saved_normal_inner_size = None;
         self.privacy_shield = false;
         self.input_locked = false;
         self.phone_screen_off = false;
@@ -866,13 +927,15 @@ impl eframe::App for AchlysSyncApp {
             if self.input_controller.is_some() {
                 self.input_controller = None;
             }
-            self.clean_mode = false;
+            self.stage_mode = StageMode::Normal;
+            self.saved_normal_inner_size = None;
             self.privacy_shield = false;
             self.phone_screen_off = false;
         }
 
-        let should_fullscreen =
-            self.clean_mode && self.active_view == ActiveView::Dashboard && is_streaming;
+        let should_fullscreen = self.stage_mode == StageMode::Fullscreen
+            && self.active_view == ActiveView::Dashboard
+            && is_streaming;
         self.sync_stream_mode_fullscreen(ctx, should_fullscreen);
 
         let is_error_now = matches!(session_snap.phase, SessionPhase::Error(_));
@@ -905,7 +968,7 @@ impl eframe::App for AchlysSyncApp {
         let ctx = ui.ctx().clone();
         let pal = Palette::for_theme(self.settings.theme);
         let session_snap = self.session.snapshot();
-        let show_clean_stage = self.clean_mode
+        let show_clean_stage = self.stage_mode != StageMode::Normal
             && self.active_view == ActiveView::Dashboard
             && matches!(session_snap.phase, SessionPhase::Active);
 
@@ -1802,7 +1865,7 @@ impl AchlysSyncApp {
                         let mut exit_bar_hovered = false;
                         if show_clean_stage {
                             let top_right_zone = egui::Rect::from_min_max(
-                                egui::pos2((avail.max.x - 250.0).max(avail.min.x), avail.min.y),
+                                egui::pos2((avail.max.x - 320.0).max(avail.min.x), avail.min.y),
                                 egui::pos2(avail.max.x, avail.min.y + 58.0),
                             );
                             let hover_top_right = ctx.input(|i| {
@@ -1811,7 +1874,7 @@ impl AchlysSyncApp {
                                     .is_some_and(|p| top_right_zone.contains(p))
                             });
                             let intro_visible =
-                                self.clean_mode_entered_at.elapsed() < Duration::from_secs(3);
+                                self.stage_mode_entered_at.elapsed() < Duration::from_secs(3);
                             if intro_visible {
                                 ctx.request_repaint_after(Duration::from_millis(250));
                             }
@@ -1842,12 +1905,56 @@ impl AchlysSyncApp {
                                                                     .color(pal.status_warn),
                                                             );
                                                         }
+                                                        if self.stage_mode == StageMode::StreamWindow {
+                                                            if ui
+                                                                .button("Minimize")
+                                                                .on_hover_text("Minimize window while audio & session continue running")
+                                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                                .clicked()
+                                                            {
+                                                                ctx.send_viewport_cmd(
+                                                                    egui::ViewportCommand::Minimized(true),
+                                                                );
+                                                            }
+                                                            if ui
+                                                                .button("Full (F11)")
+                                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                                .clicked()
+                                                            {
+                                                                self.set_stage_mode(
+                                                                    ctx,
+                                                                    StageMode::Fullscreen,
+                                                                    aw,
+                                                                    ah,
+                                                                );
+                                                            }
+                                                        } else if self.stage_mode == StageMode::Fullscreen {
+                                                            if ui
+                                                                .button("Window (F10)")
+                                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                                .clicked()
+                                                            {
+                                                                self.set_stage_mode(
+                                                                    ctx,
+                                                                    StageMode::StreamWindow,
+                                                                    aw,
+                                                                    ah,
+                                                                );
+                                                            }
+                                                        }
+                                                        let exit_label = match self.stage_mode {
+                                                            StageMode::StreamWindow => {
+                                                                "Exit (F10 / Esc)"
+                                                            }
+                                                            StageMode::Fullscreen => {
+                                                                "Exit (F11 / Esc)"
+                                                            }
+                                                            StageMode::Normal => "Back",
+                                                        };
                                                         let exit_btn = egui::Button::new(
-                                                            egui::RichText::new(
-                                                                "Exit Stream Mode (F11 / Esc)",
-                                                            )
-                                                            .size(12.0)
-                                                            .color(pal.accent_text),
+                                                            egui::RichText::new(exit_label)
+                                                                .size(12.0)
+                                                                .color(pal.accent_text),
                                                         )
                                                         .fill(pal.accent);
                                                         if ui
@@ -1857,7 +1964,12 @@ impl AchlysSyncApp {
                                                             )
                                                             .clicked()
                                                         {
-                                                            self.exit_stream_mode(ctx);
+                                                            self.set_stage_mode(
+                                                                ctx,
+                                                                StageMode::Normal,
+                                                                aw,
+                                                                ah,
+                                                            );
                                                         }
                                                     });
                                                 });
@@ -1899,13 +2011,18 @@ impl AchlysSyncApp {
                                                 }
                                                 if show_clean_stage
                                                     && ui
-                                                        .button("Exit Stream Mode")
+                                                        .button("Back to Dashboard (Esc)")
                                                         .on_hover_cursor(
                                                             egui::CursorIcon::PointingHand,
                                                         )
                                                         .clicked()
                                                 {
-                                                    self.exit_stream_mode(ctx);
+                                                    self.set_stage_mode(
+                                                        ctx,
+                                                        StageMode::Normal,
+                                                        aw,
+                                                        ah,
+                                                    );
                                                 }
                                             });
                                         });
@@ -2205,14 +2322,35 @@ impl AchlysSyncApp {
             }
 
             if ui
-                .button("Stream Mode (F11)")
+                .button("Stream Mode (F10)")
                 .on_hover_text(
-                    "Borderless fullscreen mirror without title bar or close buttons (Exit: Esc, F11, Ctrl+Shift+F, or hover top-right)",
+                    "Clean windowed mirror without sidebar/controls for OBS or background audio while minimized (Exit: F10, Esc, Ctrl+Shift+S)",
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
-                self.enter_stream_mode(ctx);
+                self.set_stage_mode(
+                    ctx,
+                    StageMode::StreamWindow,
+                    session_snap.metrics.video_width,
+                    session_snap.metrics.video_height,
+                );
+            }
+
+            if ui
+                .button("Fullscreen (F11)")
+                .on_hover_text(
+                    "Borderless fullscreen mirror without title bar or close buttons (Exit: F11, Esc, Ctrl+Shift+F, or hover top-right)",
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.set_stage_mode(
+                    ctx,
+                    StageMode::Fullscreen,
+                    session_snap.metrics.video_width,
+                    session_snap.metrics.video_height,
+                );
             }
 
             if session_snap.metrics.video_width > 0

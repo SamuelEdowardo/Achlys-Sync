@@ -139,6 +139,7 @@ pub struct SessionMetrics {
     pub video_codec_label: String,
     pub video_width: u32,
     pub video_height: u32,
+    pub video_rotation_deg: u16,
     pub video_bitrate_mbps: f32,
     pub fps: f32,
     pub decode_latency_ms: f32,
@@ -161,6 +162,7 @@ impl Default for SessionMetrics {
             video_codec_label: String::from("H.264 (AVC)"),
             video_width: 0,
             video_height: 0,
+            video_rotation_deg: 0,
             video_bitrate_mbps: 0.0,
             fps: 0.0,
             decode_latency_ms: 0.0,
@@ -290,8 +292,7 @@ impl DeviceBackend {
     pub fn input_sender(&self) -> Option<mpsc::Sender<InputEvent>> {
         match self {
             Self::Android(b) => b.session.input_sender(),
-            // Phase 2A is video-only; HID input lands in Phase 2B.
-            Self::Ios(_) => None,
+            Self::Ios(b) => b.input_sender(),
         }
     }
 

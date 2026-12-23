@@ -38,8 +38,15 @@ impl AchlysSyncApp {
                     )
                     .show(ui, |ui| {
                         let avail = ui.available_rect_before_wrap();
-                        let aw = session_snap.metrics.video_width;
-                        let ah = session_snap.metrics.video_height;
+                        let (frame_w, frame_h) = self.yuv_video_view.display_dims();
+                        let (aw, ah) = if frame_w > 0 && frame_h > 0 {
+                            (frame_w, frame_h)
+                        } else {
+                            (
+                                session_snap.metrics.video_width,
+                                session_snap.metrics.video_height,
+                            )
+                        };
 
                         let exit_bar_hovered = if show_clean_stage {
                             self.render_stage_hover_overlay(ctx, pal, avail, aw, ah)
@@ -436,8 +443,16 @@ impl AchlysSyncApp {
         pal: &Palette,
         session_snap: &SessionSnapshot,
     ) {
-        let vw = session_snap.metrics.video_width;
-        let vh = session_snap.metrics.video_height;
+        let is_ios = self.session.is_ios();
+        let (frame_w, frame_h) = self.yuv_video_view.display_dims();
+        let (vw, vh) = if frame_w > 0 && frame_h > 0 {
+            (frame_w, frame_h)
+        } else {
+            (
+                session_snap.metrics.video_width,
+                session_snap.metrics.video_height,
+            )
+        };
         let has_ctrl = self.input_controller.is_some();
 
         ui.vertical(|ui| {
@@ -449,13 +464,18 @@ impl AchlysSyncApp {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.spacing_mut().item_spacing.y = 4.0;
 
-                // Navigation group.
-                for (label, nav) in [
-                    ("Back", NavAction::Back),
-                    ("Home", NavAction::Home),
-                    ("Recent", NavAction::RecentApps),
-                    ("Rotate", NavAction::Rotate),
-                ] {
+                // Navigation group (hide Android-only buttons on iOS so every visible button works honestly).
+                let nav_items: &[(&str, NavAction)] = if is_ios {
+                    &[("Home", NavAction::Home)]
+                } else {
+                    &[
+                        ("Back", NavAction::Back),
+                        ("Home", NavAction::Home),
+                        ("Recent", NavAction::RecentApps),
+                        ("Rotate", NavAction::Rotate),
+                    ]
+                };
+                for &(label, nav) in nav_items {
                     if action_cursor(ui.button(label), has_ctrl).clicked() {
                         if let Some(ref ctrl) = self.input_controller {
                             ctrl.trigger_nav(nav);
@@ -464,11 +484,12 @@ impl AchlysSyncApp {
                 }
 
                 // Input & device panel group.
-                if ui
-                    .checkbox(&mut self.touch_simulation, "Touch drag")
-                    .on_hover_text("Simulate finger touch drag instead of mouse cursor")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .changed()
+                if !is_ios
+                    && ui
+                        .checkbox(&mut self.touch_simulation, "Touch drag")
+                        .on_hover_text("Simulate finger touch drag instead of mouse cursor")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .changed()
                 {
                     if let Some(ref mut ctrl) = self.input_controller {
                         ctrl.set_touch_simulation(self.touch_simulation);
@@ -481,7 +502,7 @@ impl AchlysSyncApp {
                     ToggleStyle::Inactive
                 };
                 if toggle_button(ui, lock_style, "Lock", pal, true)
-                    .on_hover_text("View-only mode so clicks never hit Android (Ctrl+Shift+L)")
+                    .on_hover_text("View-only mode so clicks never hit the device (Ctrl+Shift+L)")
                     .clicked()
                 {
                     self.input_locked = !self.input_locked;
@@ -490,40 +511,42 @@ impl AchlysSyncApp {
                     }
                 }
 
-                let privacy_style = if self.privacy_shield {
-                    ToggleStyle::Warn
-                } else {
-                    ToggleStyle::Inactive
-                };
-                if toggle_button(ui, privacy_style, "Privacy", pal, true)
-                    .on_hover_text(
-                        "Hide viewer screen instantly during OTP/password entry (Ctrl+Shift+B)",
-                    )
-                    .clicked()
-                {
-                    self.privacy_shield = !self.privacy_shield;
-                }
+                if !is_ios {
+                    let privacy_style = if self.privacy_shield {
+                        ToggleStyle::Warn
+                    } else {
+                        ToggleStyle::Inactive
+                    };
+                    if toggle_button(ui, privacy_style, "Privacy", pal, true)
+                        .on_hover_text(
+                            "Hide viewer screen instantly during OTP/password entry (Ctrl+Shift+B)",
+                        )
+                        .clicked()
+                    {
+                        self.privacy_shield = !self.privacy_shield;
+                    }
 
-                let screen_btn_label = if self.phone_screen_off {
-                    "Phone: Off"
-                } else {
-                    "Phone: On"
-                };
-                let screen_style = if self.phone_screen_off {
-                    ToggleStyle::Warn
-                } else {
-                    ToggleStyle::Inactive
-                };
-                if toggle_button(ui, screen_style, screen_btn_label, pal, has_ctrl)
-                    .on_hover_text(
-                        "Toggle physical Android panel (Off saves battery & heat; On restores display power and runs a wake pulse)",
-                    )
-                    .clicked()
-                {
-                    let next_power_on = self.phone_screen_off;
-                    if let Some(ref ctrl) = self.input_controller {
-                        ctrl.trigger_display_power(next_power_on);
-                        self.phone_screen_off = !self.phone_screen_off;
+                    let screen_btn_label = if self.phone_screen_off {
+                        "Phone: Off"
+                    } else {
+                        "Phone: On"
+                    };
+                    let screen_style = if self.phone_screen_off {
+                        ToggleStyle::Warn
+                    } else {
+                        ToggleStyle::Inactive
+                    };
+                    if toggle_button(ui, screen_style, screen_btn_label, pal, has_ctrl)
+                        .on_hover_text(
+                            "Toggle physical Android panel (Off saves battery & heat; On restores display power and runs a wake pulse)",
+                        )
+                        .clicked()
+                    {
+                        let next_power_on = self.phone_screen_off;
+                        if let Some(ref ctrl) = self.input_controller {
+                            ctrl.trigger_display_power(next_power_on);
+                            self.phone_screen_off = !self.phone_screen_off;
+                        }
                     }
                 }
 
@@ -537,11 +560,12 @@ impl AchlysSyncApp {
                     }
                 }
 
-                if action_cursor(ui.button("Paste"), has_ctrl)
-                    .on_hover_text(
-                        "Paste current Windows clipboard text into Android (Ctrl+Shift+V)",
-                    )
-                    .clicked()
+                if !is_ios
+                    && action_cursor(ui.button("Paste"), has_ctrl)
+                        .on_hover_text(
+                            "Paste current Windows clipboard text into Android (Ctrl+Shift+V)",
+                        )
+                        .clicked()
                 {
                     if let Some(text) = read_windows_clipboard_utf8() {
                         if let Some(ref ctrl) = self.input_controller {
@@ -596,15 +620,24 @@ impl AchlysSyncApp {
                 }
             });
 
-            // Row 2: Audio controls, optional transport switch, and Perf drawer toggle.
-            let alternate_transport = self.discovery.active_device.as_ref().and_then(|dev| {
-                dev.has_dual_transport()
-                    .then(|| dev.next_alternate_transport(session_snap.metrics.transport_type.into()))
-                    .flatten()
-                    .map(|(lbl, s, prio)| (lbl, s.to_string(), prio))
-            });
+            // Row 2: Audio controls (Android only), optional transport switch, and Perf drawer toggle.
+            let alternate_transport = if is_ios {
+                None
+            } else {
+                self.discovery.active_device.as_ref().and_then(|dev| {
+                    dev.has_dual_transport()
+                        .then(|| {
+                            dev.next_alternate_transport(session_snap.metrics.transport_type.into())
+                        })
+                        .flatten()
+                        .map(|(lbl, s, prio)| (lbl, s.to_string(), prio))
+                })
+            };
 
             let audio_and_link = |app: &mut Self, ui: &mut egui::Ui| {
+                if is_ios {
+                    return;
+                }
                 let audio_toggle_label = if app.settings.audio_enabled {
                     "Audio: On"
                 } else {
@@ -718,7 +751,7 @@ impl AchlysSyncApp {
             }
 
             ui.separator();
-            render_telemetry_footer(ui, pal, self.settings.audio_enabled, session_snap);
+            render_telemetry_footer(ui, pal, self.settings.audio_enabled, is_ios, session_snap);
 
             if self.show_perf_metrics {
                 self.render_perf_metrics_strip(ui, pal, session_snap);
@@ -763,7 +796,7 @@ impl AchlysSyncApp {
                 .wrap(),
             );
 
-            if self.settings.audio_enabled {
+            if self.settings.audio_enabled && !self.session.is_ios() {
                 let audio_line = format!(
                     "Audio: {:.1} ms est. latency | {}% ringbuf | Underruns {} | Overflows {} | Trimmed {} | Opus dec {:.2} ms",
                     rates.audio_latency_ms,
@@ -861,9 +894,16 @@ fn render_telemetry_footer(
     ui: &mut egui::Ui,
     pal: &Palette,
     audio_enabled: bool,
+    is_ios: bool,
     session_snap: &SessionSnapshot,
 ) {
-    let audio_status = if !audio_enabled {
+    let audio_status = if is_ios {
+        session_snap
+            .metrics
+            .audio_note
+            .as_ref()
+            .map(|note| (pal.text_secondary, note.clone()))
+    } else if !audio_enabled {
         Some((pal.text_secondary, "Audio off".to_string()))
     } else if let Some(ref note) = session_snap.metrics.audio_note {
         Some((pal.status_warn, note.clone()))

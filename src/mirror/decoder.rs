@@ -207,6 +207,13 @@ impl LatestFrameSlot {
         }
     }
 
+    pub fn last_seq(&self) -> u64 {
+        self.inner
+            .lock()
+            .map(|g| g.next_seq.saturating_sub(1))
+            .unwrap_or(0)
+    }
+
     pub fn return_spare(&self, buf: Vec<u8>) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.spares.len() < MAX_SPARE_FRAMES {

@@ -99,6 +99,67 @@ pub fn map_viewer_to_android(
     Some((x, y))
 }
 
+/// Maps a screen-space pixel coordinate `(x, y)` inside `(screen_w, screen_h)` to normalized
+/// 16-bit HID touchscreen space `(0..=65535, 0..=65535)`, applying inverse quarter-turn rotation.
+pub fn map_screen_to_hid_u16(
+    x: i32,
+    y: i32,
+    screen_w: u16,
+    screen_h: u16,
+    rotation_deg: u16,
+) -> (u16, u16) {
+    let max_x = screen_w.saturating_sub(1).max(1) as f32;
+    let max_y = screen_h.saturating_sub(1).max(1) as f32;
+    let nx = (x as f32 / max_x).clamp(0.0, 1.0);
+    let ny = (y as f32 / max_y).clamp(0.0, 1.0);
+    normalized_display_to_hid_u16(nx, ny, rotation_deg)
+}
+
+/// Maps a viewer-space pointer coordinate inside `content_rect` directly to normalized
+/// 16-bit HID touchscreen coordinates, accounting for letterbox offset and quarter-turn rotation.
+pub fn map_viewer_to_hid(
+    view_x: f32,
+    view_y: f32,
+    content_rect: ContentRect,
+    rotation_deg: u16,
+) -> Option<(u16, u16)> {
+    if content_rect.width <= 0.0
+        || content_rect.height <= 0.0
+        || !content_rect.contains(view_x, view_y)
+    {
+        return None;
+    }
+    let nx = ((view_x - content_rect.left) / content_rect.width).clamp(0.0, 1.0);
+    let ny = ((view_y - content_rect.top) / content_rect.height).clamp(0.0, 1.0);
+    Some(normalized_display_to_hid_u16(nx, ny, rotation_deg))
+}
+
+pub fn normalized_display_to_hid_u16(nx: f32, ny: f32, rotation_deg: u16) -> (u16, u16) {
+    let (px, py) = match rotation_deg % 360 {
+        90 => (ny, 1.0 - nx),
+        180 => (1.0 - nx, 1.0 - ny),
+        270 => (1.0 - ny, nx),
+        _ => (nx, ny),
+    };
+    let hx = (px.clamp(0.0, 1.0) * u16::MAX as f32).round() as u16;
+    let hy = (py.clamp(0.0, 1.0) * u16::MAX as f32).round() as u16;
+    (hx, hy)
+}
+
+fn map_viewer_to_android_clamped(
+    view_x: f32,
+    view_y: f32,
+    content_rect: ContentRect,
+    screen_w: u32,
+    screen_h: u32,
+) -> (i32, i32) {
+    let nx = ((view_x - content_rect.left) / content_rect.width.max(1.0)).clamp(0.0, 1.0);
+    let ny = ((view_y - content_rect.top) / content_rect.height.max(1.0)).clamp(0.0, 1.0);
+    let x = ((nx * screen_w as f32).floor() as i32).clamp(0, screen_w.saturating_sub(1) as i32);
+    let y = ((ny * screen_h as f32).floor() as i32).clamp(0, screen_h.saturating_sub(1) as i32);
+    (x, y)
+}
+
 /// Non-blocking input dispatcher and viewer state tracker.
 pub struct InputController {
     tx: mpsc::Sender<InputEvent>,
@@ -106,6 +167,7 @@ pub struct InputController {
     secondary_down: bool,
     touch_simulation: bool,
     input_locked: bool,
+    ios_mode: bool,
     last_android_pos: Option<(i32, i32)>,
     last_screen_size: (u16, u16),
 }
@@ -118,9 +180,14 @@ impl InputController {
             secondary_down: false,
             touch_simulation: true,
             input_locked: false,
+            ios_mode: false,
             last_android_pos: None,
             last_screen_size: (1, 1),
         }
+    }
+
+    pub fn set_ios_mode(&mut self, enabled: bool) {
+        self.ios_mode = enabled;
     }
 
     pub fn set_touch_simulation(&mut self, enabled: bool) {
@@ -200,12 +267,21 @@ impl InputController {
             return;
         }
 
-        let mapped = ui
-            .input(|i| i.pointer.latest_pos())
+        let latest_pos = ui.input(|i| i.pointer.latest_pos());
+        let mapped = latest_pos
             .and_then(|p| map_viewer_to_android(p.x, p.y, content_rect, android_w, android_h));
+        let clamped_during_drag = if self.primary_down {
+            latest_pos.map(|p| {
+                map_viewer_to_android_clamped(p.x, p.y, content_rect, android_w, android_h)
+            })
+        } else {
+            None
+        };
 
-        self.handle_pointer_input(ui, response, mapped);
-        self.handle_scroll_input(ui, response, mapped);
+        self.handle_pointer_input(ui, response, mapped, clamped_during_drag);
+        if !self.ios_mode {
+            self.handle_scroll_input(ui, response, mapped);
+        }
         if response.has_focus() {
             self.handle_keyboard_input(ui);
         }
@@ -216,9 +292,10 @@ impl InputController {
         ui: &egui::Ui,
         response: &egui::Response,
         mapped: Option<(i32, i32)>,
+        clamped_during_drag: Option<(i32, i32)>,
     ) {
-        // Handle right click as Back action when hovering the viewer.
-        if response.secondary_clicked() {
+        // Handle right click as Back action on Android only.
+        if !self.ios_mode && response.secondary_clicked() {
             self.trigger_nav(NavAction::Back);
         }
 
@@ -234,7 +311,7 @@ impl InputController {
                 self.send_touch(TouchPhase::Down, pos);
             }
         } else if self.primary_down && primary_is_down {
-            if let Some(pos) = mapped {
+            if let Some(pos) = mapped.or(clamped_during_drag) {
                 if self.last_android_pos != Some(pos) {
                     self.last_android_pos = Some(pos);
                     self.send_touch(TouchPhase::Move, pos);
@@ -244,7 +321,7 @@ impl InputController {
             self.primary_down = false;
             let pos = mapped.or(self.last_android_pos).unwrap_or((0, 0));
             self.send_touch(TouchPhase::Up, pos);
-        } else if !self.touch_simulation && response.hovered() {
+        } else if !self.ios_mode && !self.touch_simulation && response.hovered() {
             if let Some(pos) = mapped {
                 if self.last_android_pos != Some(pos) {
                     self.last_android_pos = Some(pos);
@@ -297,7 +374,7 @@ impl InputController {
                     repeat,
                     modifiers,
                     ..
-                } if is_forwarded_key(key, modifiers) => {
+                } if is_forwarded_key_for_mode(key, modifiers, self.ios_mode) => {
                     self.send(InputEvent::Key {
                         key,
                         pressed,
@@ -309,6 +386,27 @@ impl InputController {
             }
         }
     }
+}
+
+impl Drop for InputController {
+    fn drop(&mut self) {
+        if self.primary_down {
+            let pos = self.last_android_pos.unwrap_or((0, 0));
+            self.send_touch(TouchPhase::Up, pos);
+            self.primary_down = false;
+        }
+    }
+}
+
+fn is_forwarded_key_for_mode(key: egui::Key, modifiers: egui::Modifiers, ios_mode: bool) -> bool {
+    if ios_mode
+        && ((modifiers.ctrl && modifiers.shift)
+            || matches!(key, egui::Key::F10 | egui::Key::F11)
+            || (modifiers.ctrl && key == egui::Key::M))
+    {
+        return false;
+    }
+    is_forwarded_key(key, modifiers)
 }
 
 fn is_forwarded_key(key: egui::Key, modifiers: egui::Modifiers) -> bool {
@@ -659,5 +757,103 @@ mod tests {
         let mut msgs = Vec::new();
         translate_input_to_scrcpy(InputEvent::SetDisplayPower(false), &mut msgs);
         assert_eq!(msgs, vec![ControlMessage::SetDisplayPower { on: false }]);
+    }
+
+    #[test]
+    fn map_viewer_to_hid_handles_letterbox_and_edges() {
+        let rect = ContentRect {
+            left: 100.0,
+            top: 20.0,
+            width: 200.0,
+            height: 400.0,
+        };
+        assert_eq!(map_viewer_to_hid(99.0, 100.0, rect, 0), None);
+        assert_eq!(map_viewer_to_hid(150.0, 19.0, rect, 0), None);
+        assert_eq!(map_viewer_to_hid(100.0, 20.0, rect, 0), Some((0, 0)));
+        assert_eq!(
+            map_viewer_to_hid(300.0, 420.0, rect, 0),
+            Some((u16::MAX, u16::MAX))
+        );
+        assert_eq!(
+            map_viewer_to_hid(200.0, 220.0, rect, 0),
+            Some((32768, 32768))
+        );
+        // Letterboxed landscape content rect (e.g. 640x300 centered vertically).
+        let land_rect = ContentRect {
+            left: 40.0,
+            top: 120.0,
+            width: 640.0,
+            height: 300.0,
+        };
+        assert_eq!(map_viewer_to_hid(40.0, 119.0, land_rect, 90), None);
+        assert_eq!(
+            map_viewer_to_hid(40.0, 120.0, land_rect, 90),
+            Some((0, u16::MAX))
+        );
+        assert_eq!(map_viewer_to_hid(680.0, 120.0, land_rect, 90), Some((0, 0)));
+        assert_eq!(
+            map_viewer_to_hid(40.0, 120.0, land_rect, 270),
+            Some((u16::MAX, 0))
+        );
+        assert_eq!(map_viewer_to_hid(40.0, 420.0, land_rect, 270), Some((0, 0)));
+        assert_eq!(
+            map_viewer_to_hid(360.0, 270.0, land_rect, 180),
+            Some((32768, 32768))
+        );
+    }
+
+    #[test]
+    fn map_screen_to_hid_handles_portrait_and_landscape_rotations() {
+        // Upright portrait edges and center.
+        assert_eq!(map_screen_to_hid_u16(0, 0, 1184, 2544, 0), (0, 0));
+        assert_eq!(
+            map_screen_to_hid_u16(1183, 2543, 1184, 2544, 0),
+            (u16::MAX, u16::MAX)
+        );
+        // 90 deg CW: viewer top-left (0, 0) -> panel bottom-left (0, 65535);
+        // viewer top-right (1, 0) -> panel top-left (0, 0).
+        assert_eq!(map_screen_to_hid_u16(0, 0, 2544, 1184, 90), (0, u16::MAX));
+        assert_eq!(map_screen_to_hid_u16(2543, 0, 2544, 1184, 90), (0, 0));
+        // 180 deg.
+        assert_eq!(
+            map_screen_to_hid_u16(0, 0, 1184, 2544, 180),
+            (u16::MAX, u16::MAX)
+        );
+        // 270 deg CW: viewer top-left (0, 0) -> panel top-right (65535, 0);
+        // viewer bottom-left (0, 1) -> panel top-left (0, 0).
+        assert_eq!(map_screen_to_hid_u16(0, 0, 2544, 1184, 270), (u16::MAX, 0));
+        assert_eq!(map_screen_to_hid_u16(0, 1183, 2544, 1184, 270), (0, 0));
+    }
+
+    #[test]
+    fn ios_mode_blocks_app_shortcuts_from_forwarding() {
+        let ctrl_shift = egui::Modifiers::CTRL.plus(egui::Modifiers::SHIFT);
+        assert!(!is_forwarded_key_for_mode(egui::Key::L, ctrl_shift, true));
+        assert!(!is_forwarded_key_for_mode(egui::Key::S, ctrl_shift, true));
+        assert!(!is_forwarded_key_for_mode(
+            egui::Key::F10,
+            egui::Modifiers::NONE,
+            true
+        ));
+        assert!(!is_forwarded_key_for_mode(
+            egui::Key::M,
+            egui::Modifiers::CTRL,
+            true
+        ));
+        assert!(is_forwarded_key_for_mode(
+            egui::Key::Enter,
+            egui::Modifiers::NONE,
+            true
+        ));
+        assert!(is_forwarded_key_for_mode(
+            egui::Key::Backspace,
+            egui::Modifiers::NONE,
+            true
+        ));
+        assert!(is_forwarded_key_for_mode(
+            egui::Key::F10,
+            egui::Modifiers::NONE,
+            false
+        ));
     }
 }

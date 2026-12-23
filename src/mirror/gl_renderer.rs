@@ -8,13 +8,58 @@ use std::time::Instant;
 use tracing::{error, info, warn};
 
 #[rustfmt::skip]
-const QUAD_VERTICES: [f32; 16] = [
-    // pos_x, pos_y, u, v
+const QUAD_VERTICES_0: [f32; 16] = [
+    // pos_x, pos_y, u, v (upright)
     -1.0,  1.0, 0.0, 0.0,
     -1.0, -1.0, 0.0, 1.0,
      1.0,  1.0, 1.0, 0.0,
      1.0, -1.0, 1.0, 1.0,
 ];
+
+#[rustfmt::skip]
+const QUAD_VERTICES_90: [f32; 16] = [
+    // 90 deg clockwise
+    -1.0,  1.0, 0.0, 1.0,
+    -1.0, -1.0, 1.0, 1.0,
+     1.0,  1.0, 0.0, 0.0,
+     1.0, -1.0, 1.0, 0.0,
+];
+
+#[rustfmt::skip]
+const QUAD_VERTICES_180: [f32; 16] = [
+    // 180 deg
+    -1.0,  1.0, 1.0, 1.0,
+    -1.0, -1.0, 1.0, 0.0,
+     1.0,  1.0, 0.0, 1.0,
+     1.0, -1.0, 0.0, 0.0,
+];
+
+#[rustfmt::skip]
+const QUAD_VERTICES_270: [f32; 16] = [
+    // 270 deg clockwise (90 deg counter-clockwise)
+    -1.0,  1.0, 1.0, 0.0,
+    -1.0, -1.0, 0.0, 0.0,
+     1.0,  1.0, 1.0, 1.0,
+     1.0, -1.0, 0.0, 1.0,
+];
+
+fn normalize_rotation_deg(deg: u16) -> u16 {
+    match deg % 360 {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    }
+}
+
+fn quad_vertices_for_rotation(deg: u16) -> &'static [f32; 16] {
+    match normalize_rotation_deg(deg) {
+        90 => &QUAD_VERTICES_90,
+        180 => &QUAD_VERTICES_180,
+        270 => &QUAD_VERTICES_270,
+        _ => &QUAD_VERTICES_0,
+    }
+}
 
 const VERT_140: &str = r#"#version 140
 in vec2 a_pos;
@@ -133,6 +178,7 @@ struct GlResources {
     attr_pos: u32,
     attr_uv: u32,
     use_r8_rg8: bool,
+    uploaded_rot: u16,
     alloc_w: u32,
     alloc_h: u32,
     alloc_layout: Option<PixelLayout>,
@@ -186,8 +232,8 @@ impl GlResources {
         }
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
         let vert_bytes = std::slice::from_raw_parts(
-            QUAD_VERTICES.as_ptr() as *const u8,
-            std::mem::size_of_val(&QUAD_VERTICES),
+            QUAD_VERTICES_0.as_ptr() as *const u8,
+            std::mem::size_of_val(&QUAD_VERTICES_0),
         );
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vert_bytes, glow::STATIC_DRAW);
 
@@ -240,6 +286,7 @@ impl GlResources {
             attr_pos,
             attr_uv,
             use_r8_rg8: use_140,
+            uploaded_rot: 0,
             alloc_w: 0,
             alloc_h: 0,
             alloc_layout: None,
@@ -342,10 +389,22 @@ impl GlResources {
         self.last_full_range = frame.full_range;
     }
 
-    unsafe fn draw(&self, gl: &glow::Context) {
+    unsafe fn draw(&mut self, gl: &glow::Context, rotation_deg: u16) {
         let Some(layout) = self.alloc_layout else {
             return;
         };
+        let norm_rot = normalize_rotation_deg(rotation_deg);
+        if self.uploaded_rot != norm_rot {
+            let verts = quad_vertices_for_rotation(norm_rot);
+            let vert_bytes = std::slice::from_raw_parts(
+                verts.as_ptr() as *const u8,
+                std::mem::size_of_val(verts),
+            );
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, vert_bytes, glow::STATIC_DRAW);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            self.uploaded_rot = norm_rot;
+        }
         gl.disable(glow::DEPTH_TEST);
         gl.disable(glow::CULL_FACE);
         gl.disable(glow::BLEND);
@@ -421,6 +480,8 @@ struct GlState {
     pending_frame: Option<Arc<VideoFrameBuffer>>,
     retired_frame: Option<Arc<VideoFrameBuffer>>,
     has_frame: bool,
+    frame_dims: (u32, u32),
+    rotation_deg: u16,
     resources: Option<GlResources>,
     init_failed: bool,
     last_present_at: Option<Instant>,
@@ -448,6 +509,8 @@ impl GlYuvVideoView {
                 pending_frame: None,
                 retired_frame: None,
                 has_frame: false,
+                frame_dims: (0, 0),
+                rotation_deg: 0,
                 resources: None,
                 init_failed: false,
                 last_present_at: None,
@@ -464,9 +527,27 @@ impl GlYuvVideoView {
             .has_frame
     }
 
+    pub fn set_rotation_deg(&self, deg: u16) {
+        let norm = normalize_rotation_deg(deg);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.rotation_deg = norm;
+    }
+
+    /// Returns the active rendered frame dimensions after applying quarter-turn rotation.
+    pub fn display_dims(&self) -> (u32, u32) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h) = guard.frame_dims;
+        if guard.rotation_deg == 90 || guard.rotation_deg == 270 {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
     pub fn submit_frame(&self, frame: Arc<VideoFrameBuffer>, slot: &LatestFrameSlot) {
         let (old_pending, old_retired) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.frame_dims = (frame.width, frame.height);
             let old_p = guard.pending_frame.replace(frame);
             let old_r = guard.retired_frame.take();
             guard.has_frame = true;
@@ -498,6 +579,8 @@ impl GlYuvVideoView {
         guard.pending_frame = None;
         guard.retired_frame = None;
         guard.has_frame = false;
+        guard.frame_dims = (0, 0);
+        guard.rotation_deg = 0;
         guard.last_present_at = None;
         guard.consecutive_gl_errors = 0;
     }
@@ -532,6 +615,7 @@ impl GlYuvVideoView {
 
                     let pending = guard.pending_frame.take();
                     let has_frame = guard.has_frame;
+                    let rotation_deg = guard.rotation_deg;
                     let mut frame_uploaded = false;
                     if let Some(ref mut res) = guard.resources {
                         if let Some(ref frame) = pending {
@@ -542,13 +626,18 @@ impl GlYuvVideoView {
                         }
                         if has_frame {
                             // SAFETY: `res` owns live GL shader/textures created in this context.
-                            unsafe { res.draw(gl) };
+                            unsafe { res.draw(gl, rotation_deg) };
                         }
                     }
 
                     // Recover cleanly from GPU device/driver reset if repeated GL errors occur.
-                    if unsafe { gl.get_error() } != glow::NO_ERROR {
+                    let gl_err = unsafe { gl.get_error() };
+                    if gl_err != glow::NO_ERROR {
                         guard.consecutive_gl_errors += 1;
+                        warn!(
+                            "OpenGL error during video render: code={gl_err:#x} (streak={})",
+                            guard.consecutive_gl_errors
+                        );
                         if guard.consecutive_gl_errors >= 3 {
                             warn!("OpenGL error detected during video render; recreating shader resources");
                             if let Some(old_res) = guard.resources.take() {

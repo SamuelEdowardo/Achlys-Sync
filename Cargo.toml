@@ -36,6 +36,7 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     "tss",
     "core_device",
     "display_stream",
+    "springboardservices",
 ] }
 plist = "1.8"
 uuid = { version = "1", features = ["v4"] }

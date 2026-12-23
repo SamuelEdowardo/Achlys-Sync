@@ -21,6 +21,7 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     "tss",
     "core_device",
     "display_stream",
+    "springboardservices",
 ] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "io-util", "signal", "sync"] }
 uuid = { version = "1", features = ["v4"] }

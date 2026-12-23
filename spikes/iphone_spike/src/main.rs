@@ -10,7 +10,12 @@ use idevice::{
     core_device::{
         CallInfoBlob, DisplayServiceClient, HevcDepacketizer, RtpPacket,
         build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
-        build_start_video_parameters, hid::UniversalHidServiceClient, parse_answer_media_blob,
+        build_start_video_parameters,
+        hid::{
+            ButtonState, IndigoHidClient, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE,
+            UniversalHidServiceClient,
+        },
+        parse_answer_media_blob,
     },
     core_device_proxy::CoreDeviceProxy,
     lockdown::LockdownClient,
@@ -18,6 +23,7 @@ use idevice::{
     pairing_file::PairingFile,
     provider::IdeviceProvider,
     rsd::RsdHandshake,
+    springboardservices::SpringBoardServicesClient,
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection},
 };
 
@@ -61,6 +67,8 @@ struct Args {
     out_path: Option<PathBuf>,
     run_hid: bool,
     run_hid_seq: bool,
+    run_nav_diag: bool,
+    run_orientation: bool,
     do_pair: bool,
     tap_xy: (u16, u16),
     swipe: (u16, u16, u16, u16),
@@ -75,6 +83,8 @@ impl Default for Args {
             out_path: None,
             run_hid: false,
             run_hid_seq: false,
+            run_nav_diag: false,
+            run_orientation: false,
             do_pair: false,
             tap_xy: (32768, 32768),
             swipe: (32768, 48000, 32768, 16000),
@@ -126,6 +136,13 @@ fn parse_args() -> Result<Args, String> {
             "--hid-seq" => {
                 args.run_hid = true;
                 args.run_hid_seq = true;
+            }
+            "--nav-diag" => {
+                args.run_hid = true;
+                args.run_nav_diag = true;
+            }
+            "--orientation" => {
+                args.run_orientation = true;
             }
             "--pair" => {
                 args.do_pair = true;
@@ -238,6 +255,24 @@ async fn run_spike(args: Args) -> Result<(), (&'static str, String)> {
         .map_err(|e| ("pairing", format!("lockdownd connect failed: {e:?}")))?;
 
     // Check pairing/session; only re-pair when explicitly requested with --pair.
+    let app_pairing_pf = if args.run_orientation || args.run_nav_diag {
+        std::env::var_os("APPDATA")
+            .map(|a| {
+                PathBuf::from(a)
+                    .join("AchlysSync")
+                    .join("pairing")
+                    .join(format!("{}.plist", usb_dev.udid))
+            })
+            .filter(|p| p.is_file())
+            .and_then(|p| {
+                std::fs::read(&p)
+                    .ok()
+                    .and_then(|b| PairingFile::from_bytes(&b).ok())
+                    .map(|pf| (pf, p))
+            })
+    } else {
+        None
+    };
     let pairing_res = if args.do_pair {
         let mut pair_mux = UsbmuxdConnection::default()
             .await
@@ -271,6 +306,18 @@ async fn run_spike(args: Args) -> Result<(), (&'static str, String)> {
             pairing: pf,
         });
         Ok(())
+    } else if let Some((pf, path)) = app_pairing_pf {
+        println!("Pairing file loaded from per-user store: {}", path.display());
+        let r = lockdown
+            .start_session(&pf)
+            .await
+            .map(|_| ())
+            .map_err(|e| ("pairing", format!("lockdownd start_session (app store) failed: {e:?}")));
+        provider = Box::new(MemPairedProvider {
+            inner: provider,
+            pairing: pf,
+        });
+        r
     } else {
         match provider.get_pairing_file().await {
             Ok(pf) => {
@@ -327,6 +374,33 @@ async fn run_spike(args: Args) -> Result<(), (&'static str, String)> {
         Err(e) => println!("  DeveloperModeStatus: <error: {e:?}>"),
     }
     println!("PASS [pairing]");
+
+    if args.run_orientation {
+        println!("\n=== PROBE: SpringBoardServicesClient::get_interface_orientation() ===");
+        match SpringBoardServicesClient::connect(&*provider).await {
+            Ok(mut sb) => {
+                let end = Instant::now() + Duration::from_secs(args.duration_secs);
+                while Instant::now() < end {
+                    match sb.get_interface_orientation().await {
+                        Ok(o) => println!(
+                            "[{:5.1}s] lockdownd orientation = {:?} ({})",
+                            (args.duration_secs as f64)
+                                - end.saturating_duration_since(Instant::now()).as_secs_f64(),
+                            o,
+                            o as u8
+                        ),
+                        Err(e) => {
+                            println!("lockdownd get_interface_orientation ERROR: {e:?}");
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+            }
+            Err(e) => println!("SpringBoardServicesClient::connect ERROR: {e:?}"),
+        }
+        return Ok(());
+    }
 
     // -------------------------------------------------------------------------
     // Stage 0: Developer Mode detection & reveal via com.apple.amfi.lockdown
@@ -693,13 +767,15 @@ async fn run_spike(args: Args) -> Result<(), (&'static str, String)> {
     loop {
         if !hid_done && (rtp_count > 0 || start.elapsed() >= Duration::from_secs(2)) {
             hid_done = true;
-            let res = if args.run_hid_seq {
+            let res = if args.run_nav_diag {
+                run_nav_diag_stage(&mut adapter, &mut handshake, &mut display, &video_udp, start).await
+            } else if args.run_hid_seq {
                 run_hid_seq_stage(&mut adapter, &mut handshake, &video_udp).await
             } else {
                 run_hid_stage(&mut adapter, &mut handshake, args).await
             };
             hid_result = Some(res);
-            if args.run_hid_seq {
+            if args.run_hid_seq || args.run_nav_diag {
                 break;
             }
         }
@@ -901,5 +977,134 @@ async fn run_hid_seq_stage(
     drain_udp_for(video_udp, Duration::from_millis(500)).await;
 
     println!("PASS [HID-SEQ]");
+    Ok(())
+}
+
+async fn run_nav_diag_stage(
+    adapter: &mut idevice::tcp::handle::AdapterHandle,
+    handshake: &mut RsdHandshake,
+    display: &mut DisplayServiceClient<Box<dyn idevice::ReadWrite>>,
+    video_udp: &idevice::tcp::handle::UdpSocketHandle,
+    session_start: Instant,
+) -> Result<(), (&'static str, String)> {
+    println!("\n=== NAV-DIAG: Home (Indigo) + Recent (swipe+hold) + Back (edge swipe) ===");
+    let mut hid = UniversalHidServiceClient::connect_rsd(adapter, handshake)
+        .await
+        .map_err(|e| ("HID", format!("UniversalHidServiceClient connect failed: {e:?}")))?;
+    let surfaces = hid.list_connected_services().await.unwrap_or_default();
+    println!("[{:6.3}s] HID surfaces ({}):", session_start.elapsed().as_secs_f64(), surfaces.len());
+    for s in &surfaces {
+        println!("  id={} product={:?} page={:?} usage={:?}", s.service_id, s.product, s.primary_usage_page, s.primary_usage);
+    }
+    let mut indigo = match IndigoHidClient::connect_rsd(adapter, handshake).await {
+        Ok(c) => {
+            println!("[{:6.3}s] Indigo connected OK", session_start.elapsed().as_secs_f64());
+            Some(c)
+        }
+        Err(e) => {
+            println!("[{:6.3}s] Indigo connect ERROR: {e:?}", session_start.elapsed().as_secs_f64());
+            None
+        }
+    };
+
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<&'static str>(8);
+    let hid_handle = tokio::spawn(async move {
+        // Test 1: Home button via Indigo (0x0C, 0x40)
+        if let Some(ref mut ind) = indigo {
+            let _ = ev_tx.send("HOME_START").await;
+            let r1 = tokio::time::timeout(Duration::from_millis(800), ind.send_button(0x0C, 0x40, ButtonState::Down)).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let r2 = tokio::time::timeout(Duration::from_millis(800), ind.send_button(0x0C, 0x40, ButtonState::Up)).await;
+            println!("  INDIGO HOME result: down={r1:?} up={r2:?}");
+            let _ = ev_tx.send("HOME_END").await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // Test 2: Recent swipe+hold
+        let _ = ev_tx.send("RECENT_START").await;
+        for i in 0..=12usize {
+            let t = i as f32 / 12.0;
+            let y = ((0.99 + (0.58 - 0.99) * t) * 65535.0).round() as u16;
+            let _ = tokio::time::timeout(Duration::from_millis(800), hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, 32768, y, None)).await;
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let _ = tokio::time::timeout(Duration::from_millis(800), hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, 32768, 38010, None)).await;
+        let _ = ev_tx.send("RECENT_END").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // Test 3: Back left-edge swipe
+        let _ = ev_tx.send("BACK_START").await;
+        for i in 0..=10usize {
+            let t = i as f32 / 10.0;
+            let x = ((0.01 + (0.65 - 0.01) * t) * 65535.0).round() as u16;
+            let _ = tokio::time::timeout(Duration::from_millis(800), hid.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, 32768, None)).await;
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(800), hid.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, 42598, 32768, None)).await;
+        let _ = ev_tx.send("BACK_END").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = ev_tx.send("DONE").await;
+    });
+
+    let mut last_rtp = Instant::now();
+    let mut rtp_after_mark = 0u64;
+    let mut max_gap_ms = 0.0f64;
+    let mut current_phase = "PRE";
+    let mut mark_at = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if Instant::now() >= deadline {
+            println!("[{:6.3}s] DIAG deadline hit", session_start.elapsed().as_secs_f64());
+            break;
+        }
+        tokio::select! {
+            biased;
+            maybe_ev = ev_rx.recv() => {
+                let Some(tag) = maybe_ev else { break; };
+                let now = Instant::now();
+                println!(
+                    "[{:6.3}s] MARK {tag} (prev={current_phase} rtp_packets={rtp_after_mark} last_rtp_age={:.1}ms max_gap={max_gap_ms:.1}ms)",
+                    session_start.elapsed().as_secs_f64(),
+                    last_rtp.elapsed().as_secs_f64() * 1000.0
+                );
+                current_phase = tag;
+                rtp_after_mark = 0;
+                max_gap_ms = 0.0;
+                mark_at = now;
+                if tag == "DONE" {
+                    break;
+                }
+            }
+            dg = video_udp.recv() => {
+                match dg {
+                    Ok(_) => {
+                        let now = Instant::now();
+                        let gap = now.duration_since(last_rtp).as_secs_f64() * 1000.0;
+                        if gap > max_gap_ms { max_gap_ms = gap; }
+                        if rtp_after_mark == 0 && gap > 150.0 {
+                            println!(
+                                "[{:6.3}s] FIRST RTP after {current_phase} (gap={gap:.1}ms, since_mark={:.1}ms)",
+                                session_start.elapsed().as_secs_f64(),
+                                now.duration_since(mark_at).as_secs_f64() * 1000.0
+                            );
+                        }
+                        last_rtp = now;
+                        rtp_after_mark += 1;
+                    }
+                    Err(e) => {
+                        println!("[{:6.3}s] video_udp.recv ERROR: {e:?}", session_start.elapsed().as_secs_f64());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let _ = hid_handle.await;
+    let status = tokio::time::timeout(Duration::from_secs(2), display.get_media_stream_server_status()).await;
+    println!("[{:6.3}s] server_status after diag: ok={}", session_start.elapsed().as_secs_f64(), matches!(status, Ok(Ok(_))));
+    if let Ok(Err(e)) = status {
+        println!("  server_status ERROR: {e:?}");
+    }
     Ok(())
 }

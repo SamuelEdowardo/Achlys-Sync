@@ -1,3 +1,4 @@
+pub mod hid;
 pub mod session;
 
 pub use session::IosBackend;

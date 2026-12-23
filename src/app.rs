@@ -383,6 +383,7 @@ impl AchlysSyncApp {
     fn handle_global_hotkeys(&mut self, ctx: &egui::Context, session_snap: &SessionSnapshot) {
         let is_active = matches!(session_snap.phase, SessionPhase::Active)
             && self.active_view == ActiveView::Dashboard;
+        let is_ios = self.session.is_ios();
         let ctrl_shift = egui::Modifiers::CTRL.plus(egui::Modifiers::SHIFT);
         let ctrl_only = egui::Modifiers::CTRL;
 
@@ -426,16 +427,20 @@ impl AchlysSyncApp {
             if is_active && i.consume_key(ctrl_shift, egui::Key::L) {
                 toggle_input_lock = true;
             }
-            if is_active && i.consume_key(ctrl_shift, egui::Key::B) {
+            if is_active && !is_ios && i.consume_key(ctrl_shift, egui::Key::B) {
                 toggle_privacy = true;
             }
-            if is_active && i.consume_key(ctrl_shift, egui::Key::V) {
+            if is_active && !is_ios && i.consume_key(ctrl_shift, egui::Key::V) {
                 paste_clip = true;
             }
             if i.consume_key(ctrl_shift, egui::Key::T) {
                 toggle_top = true;
             }
-            if is_active && self.settings.audio_enabled && i.consume_key(ctrl_only, egui::Key::M) {
+            if is_active
+                && !is_ios
+                && self.settings.audio_enabled
+                && i.consume_key(ctrl_only, egui::Key::M)
+            {
                 toggle_mute = true;
             }
         });
@@ -759,6 +764,7 @@ impl AchlysSyncApp {
     fn sync_input_controller(&mut self) {
         if let Some(tx) = self.session.input_sender() {
             let mut ctrl = InputController::new(tx);
+            ctrl.set_ios_mode(self.session.is_ios());
             ctrl.set_touch_simulation(self.touch_simulation);
             ctrl.set_input_locked(self.input_locked);
             self.input_controller = Some(ctrl);
@@ -954,6 +960,8 @@ impl eframe::App for AchlysSyncApp {
             self.ios_reconnect_attempts = 0;
             self.ios_reconnect_after = None;
             // Never pause frame pulls when unfocused/minimized so OBS Window Capture & audio stay live.
+            self.yuv_video_view
+                .set_rotation_deg(session_snap.metrics.video_rotation_deg);
             self.pull_latest_video_frame();
             if self.input_controller.is_none() {
                 self.sync_input_controller();
@@ -1049,9 +1057,17 @@ impl eframe::App for AchlysSyncApp {
             self.spawn_ios_scan(ctx.clone());
         }
 
+        let header_state = self.header_visual_state(&session_snap);
+        let ios_waiting_reconnect = self.session.is_ios() && self.ios_reconnect_after.is_some();
         let repaint_delay = if self.pending_send_to_back_ticks > 0 {
             Duration::from_millis(16)
-        } else if self.discovery.active_device.is_none() && !is_streaming {
+        } else if ios_waiting_reconnect {
+            Duration::from_millis(200)
+        } else if matches!(
+            header_state,
+            header::HeaderVisualState::Disconnected | header::HeaderVisualState::Transitioning
+        ) && !is_streaming
+        {
             Duration::from_millis(500)
         } else {
             Duration::from_secs(2)

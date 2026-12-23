@@ -158,7 +158,7 @@ impl AchlysSyncApp {
                 ui.add_space(6.0);
                 if selected && is_streaming {
                     ui.label(
-                        egui::RichText::new("Mirroring live (Phase 2A: video-only)")
+                        egui::RichText::new("Mirroring live")
                             .size(11.5)
                             .color(pal.status_ok),
                     );

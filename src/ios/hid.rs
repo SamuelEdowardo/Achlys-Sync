@@ -15,15 +15,24 @@ use tracing::{debug, info, warn};
 
 const HID_CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const HID_OP_TIMEOUT: Duration = Duration::from_millis(800);
+// Only coalesce queued touch Move samples once backlog exceeds this threshold so swipes stay smooth.
+const MOVE_COALESCE_QUEUE_THRESHOLD: usize = 6;
 const HID_KEY_TAP_HOLD: Duration = Duration::from_millis(8);
 const HID_KEY_INTER_CHAR_GAP: Duration = Duration::from_millis(4);
 const HID_HOME_BUTTON_HOLD: Duration = Duration::from_millis(40);
+const HID_VOL_STEP_HOLD: Duration = Duration::from_millis(25);
+const HID_VOL_STEP_GAP: Duration = Duration::from_millis(25);
+const HID_VOL_RESTORE_TIMEOUT: Duration = Duration::from_millis(250);
+const VOLUME_MUTE_DOWN_STEPS: u32 = 16;
+const VOLUME_RESTORE_UP_STEPS: u32 = 8;
 
 /// HID Keyboard/Keypad usage page (0x07) Left Shift modifier.
 const HID_USAGE_LEFT_SHIFT: u8 = 0xE1;
-/// HID Consumer Page (0x0C) Menu/Home button usage used by Apple CoreDevice Indigo.
+/// HID Consumer Page (0x0C) usages used by Apple CoreDevice Indigo.
 const CONSUMER_USAGE_PAGE: u64 = 0x0C;
 const CONSUMER_USAGE_MENU_HOME: u64 = 0x40;
+const CONSUMER_USAGE_VOLUME_UP: u64 = 0xE9;
+const CONSUMER_USAGE_VOLUME_DOWN: u64 = 0xEA;
 
 /// Maps an ASCII printable character to `(hid_usage_code, needs_shift)` on HID page `0x07`.
 /// Returns `None` for non-ASCII or control characters not directly representable on a US HID keyboard.
@@ -117,6 +126,11 @@ pub struct IosHidBridge {
     indigo: Option<IndigoHidClient<Box<dyn idevice::ReadWrite>>>,
     keyboard: Option<MainKeyboardService>,
     active_touch: Option<(u16, u16)>,
+    touch_start: Option<(u16, u16, Instant)>,
+    touch_moves: u32,
+    touch_errors: u32,
+    touch_dropped_moves: u32,
+    phone_speaker_muted_by_us: bool,
     surfaces: Vec<HidSurface>,
 }
 
@@ -207,6 +221,11 @@ impl IosHidBridge {
             indigo,
             keyboard,
             active_touch: None,
+            touch_start: None,
+            touch_moves: 0,
+            touch_errors: 0,
+            touch_dropped_moves: 0,
+            phone_speaker_muted_by_us: false,
             surfaces,
         })
     }
@@ -283,33 +302,134 @@ impl IosHidBridge {
     async fn send_touch(&mut self, phase: TouchPhase, x: u16, y: u16) {
         match phase {
             TouchPhase::Down => {
-                self.active_touch = Some((x, y));
-                let _ = tokio::time::timeout(
+                // Guarantee clean contact edge if a previous drag never lifted.
+                if let Some((prev_x, prev_y)) = self.active_touch.take() {
+                    warn!(
+                        "iOS HID releasing orphaned contact ({prev_x},{prev_y}) before new DOWN ({x},{y})"
+                    );
+                    let _ = tokio::time::timeout(
+                        HID_OP_TIMEOUT,
+                        self.universal.send_touchscreen(
+                            TOUCHSCREEN_STATE_RELEASE,
+                            prev_x,
+                            prev_y,
+                            None,
+                        ),
+                    )
+                    .await;
+                }
+                self.touch_dropped_moves = 0;
+                match tokio::time::timeout(
                     HID_OP_TIMEOUT,
                     self.universal
                         .send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, None),
                 )
-                .await;
+                .await
+                {
+                    Ok(Ok(())) => {
+                        self.active_touch = Some((x, y));
+                        self.touch_start = Some((x, y, Instant::now()));
+                        self.touch_moves = 0;
+                        self.touch_errors = 0;
+                        debug!("iOS HID touch DOWN ({x},{y}) ok");
+                    }
+                    Ok(Err(e)) => {
+                        self.active_touch = None;
+                        self.touch_start = None;
+                        warn!("iOS HID touch DOWN ({x},{y}) failed: {e:?}");
+                    }
+                    Err(_) => {
+                        self.active_touch = None;
+                        self.touch_start = None;
+                        warn!("iOS HID touch DOWN ({x},{y}) timed out");
+                    }
+                }
             }
             TouchPhase::Move => {
                 if self.active_touch.is_some() {
                     self.active_touch = Some((x, y));
-                    let _ = tokio::time::timeout(
+                    self.touch_moves = self.touch_moves.saturating_add(1);
+                    match tokio::time::timeout(
                         HID_OP_TIMEOUT,
                         self.universal
                             .send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, None),
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            self.touch_errors = self.touch_errors.saturating_add(1);
+                            if self.touch_errors <= 3 {
+                                warn!("iOS HID touch MOVE ({x},{y}) failed: {e:?}");
+                            }
+                        }
+                        Err(_) => {
+                            self.touch_errors = self.touch_errors.saturating_add(1);
+                            if self.touch_errors <= 3 {
+                                warn!("iOS HID touch MOVE ({x},{y}) timed out");
+                            }
+                        }
+                    }
+                } else {
+                    self.touch_dropped_moves = self.touch_dropped_moves.saturating_add(1);
+                    if self.touch_dropped_moves == 1 {
+                        warn!(
+                            "iOS HID ignoring MOVE ({x},{y}) because no active contact (DOWN failed or cleared)"
+                        );
+                    }
                 }
             }
             TouchPhase::Up => {
-                let (rx, ry) = self.active_touch.take().unwrap_or((x, y));
-                let _ = tokio::time::timeout(
+                // Release at the actual Up coordinate rather than the previous Move;
+                // send a final CONTACT at (x, y) if it moved since the last contact so
+                // iOS gesture velocity sees the full swipe endpoint (matches idevice::drag).
+                let prev = self.active_touch.take();
+                let (rx, ry) = (x, y);
+                if let Some(prev_xy) = prev {
+                    if prev_xy != (rx, ry) {
+                        let _ = tokio::time::timeout(
+                            HID_OP_TIMEOUT,
+                            self.universal.send_touchscreen(
+                                TOUCHSCREEN_STATE_CONTACT,
+                                rx,
+                                ry,
+                                None,
+                            ),
+                        )
+                        .await;
+                    }
+                }
+                let res = tokio::time::timeout(
                     HID_OP_TIMEOUT,
                     self.universal
                         .send_touchscreen(TOUCHSCREEN_STATE_RELEASE, rx, ry, None),
                 )
                 .await;
+                let ok = match res {
+                    Ok(Ok(())) => true,
+                    Ok(Err(e)) => {
+                        self.touch_errors = self.touch_errors.saturating_add(1);
+                        warn!("iOS HID touch UP ({rx},{ry}) failed: {e:?}");
+                        false
+                    }
+                    Err(_) => {
+                        self.touch_errors = self.touch_errors.saturating_add(1);
+                        warn!("iOS HID touch UP ({rx},{ry}) timed out");
+                        false
+                    }
+                };
+                let (sx, sy, elapsed_ms) = self
+                    .touch_start
+                    .take()
+                    .map(|(sx, sy, t)| (sx, sy, t.elapsed().as_secs_f64() * 1000.0))
+                    .unwrap_or((rx, ry, 0.0));
+                info!(
+                    "iOS HID touch ({sx},{sy})->({rx},{ry}) moves={} dropped={} errs={} ok={ok} elapsed_ms={elapsed_ms:.1}",
+                    self.touch_moves, self.touch_dropped_moves, self.touch_errors
+                );
+                self.touch_moves = 0;
+                self.touch_dropped_moves = 0;
+                self.touch_errors = 0;
             }
             TouchPhase::Hover => {}
         }
@@ -465,9 +585,79 @@ impl IosHidBridge {
         }
     }
 
-    /// Releases active touch and removes the virtual `mainKeyboard` service on teardown.
+    /// Lowers the iPhone speaker to 0 via HID Volume Down (16 steps) when `mute` is true, or
+    /// restores ~50% via HID Volume Up (8 steps) when `mute` is false. Stops immediately on the
+    /// first transport error/timeout so an unplugged cable never stalls teardown.
+    pub async fn set_phone_speaker_muted(&mut self, mute: bool) -> bool {
+        if mute == self.phone_speaker_muted_by_us {
+            return true;
+        }
+        let Some(ref mut indigo) = self.indigo else {
+            warn!("iOS HID Indigo unavailable; cannot change iPhone speaker volume");
+            return false;
+        };
+        let (usage, steps, label, op_timeout) = if mute {
+            (
+                CONSUMER_USAGE_VOLUME_DOWN,
+                VOLUME_MUTE_DOWN_STEPS,
+                "mute (Volume Down x16)",
+                HID_OP_TIMEOUT,
+            )
+        } else {
+            (
+                CONSUMER_USAGE_VOLUME_UP,
+                VOLUME_RESTORE_UP_STEPS,
+                "restore ~50% (Volume Up x8)",
+                HID_VOL_RESTORE_TIMEOUT,
+            )
+        };
+        let started = Instant::now();
+        let mut sent = 0u32;
+        let mut failed = false;
+        for _ in 0..steps {
+            let down = tokio::time::timeout(
+                op_timeout,
+                indigo.send_button(CONSUMER_USAGE_PAGE, usage, ButtonState::Down),
+            )
+            .await;
+            if !matches!(down, Ok(Ok(()))) {
+                failed = true;
+                break;
+            }
+            tokio::time::sleep(HID_VOL_STEP_HOLD).await;
+            let up = tokio::time::timeout(
+                op_timeout,
+                indigo.send_button(CONSUMER_USAGE_PAGE, usage, ButtonState::Up),
+            )
+            .await;
+            if !matches!(up, Ok(Ok(()))) {
+                failed = true;
+                break;
+            }
+            sent += 1;
+            tokio::time::sleep(HID_VOL_STEP_GAP).await;
+        }
+        if mute {
+            if sent > 0 {
+                self.phone_speaker_muted_by_us = true;
+            }
+        } else {
+            self.phone_speaker_muted_by_us = false;
+        }
+        info!(
+            "iOS speaker {label}: sent={sent}/{steps} failed={failed} elapsed_ms={:.1}",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        !failed
+    }
+
+    /// Releases active touch, restores iPhone speaker volume if muted by us, and removes the
+    /// virtual `mainKeyboard` service on teardown.
     pub async fn shutdown(&mut self) {
         self.release_stuck_touch().await;
+        if self.phone_speaker_muted_by_us {
+            let _ = self.set_phone_speaker_muted(false).await;
+        }
         if let Some(mut kb) = self.keyboard.take() {
             let _ =
                 tokio::time::timeout(HID_OP_TIMEOUT, self.universal.reset_main_keyboard(&mut kb))
@@ -494,18 +684,26 @@ pub fn coalesce_input_event(
             ..
         }
     ) {
-        while let Ok(next) = rx.try_recv() {
-            if matches!(
-                next,
-                InputEvent::Touch {
-                    phase: TouchPhase::Move,
-                    ..
+        // Keep intermediate move samples for smooth Home Screen/Settings swipes unless backlog builds up.
+        if rx.len() > MOVE_COALESCE_QUEUE_THRESHOLD {
+            let mut dropped = 0u32;
+            while let Ok(next) = rx.try_recv() {
+                if matches!(
+                    next,
+                    InputEvent::Touch {
+                        phase: TouchPhase::Move,
+                        ..
+                    }
+                ) {
+                    current = next;
+                    dropped += 1;
+                } else {
+                    deferred = Some(next);
+                    break;
                 }
-            ) {
-                current = next;
-            } else {
-                deferred = Some(next);
-                break;
+            }
+            if dropped > 0 {
+                debug!("Coalesced {dropped} queued iOS touch Move event(s) under backlog");
             }
         }
     } else if matches!(current, InputEvent::Nav(_)) {
@@ -526,16 +724,26 @@ pub fn coalesce_input_event(
     (current, deferred)
 }
 
-/// Isolated async worker task executing all HID touch, keyboard, and multi-step nav gestures
-/// completely off the RTP/RTCP display stream loop.
+/// Shared runtime coordination signals passed to [`run_ios_hid_worker`].
+pub struct HidWorkerState {
+    pub active_rotation_deg: Arc<AtomicU16>,
+    pub gesture_active: Arc<AtomicBool>,
+    pub keyframe_notify: Arc<Notify>,
+    pub mute_phone_speaker: Arc<AtomicBool>,
+    pub speaker_notify: Arc<Notify>,
+}
+
+/// Isolated async worker task executing all HID touch, keyboard, speaker volume sync, and nav
+/// gestures completely off the RTP/RTCP display stream loop.
 pub async fn run_ios_hid_worker(
     mut hid: IosHidBridge,
     mut input_rx: mpsc::Receiver<InputEvent>,
     mut cancel_rx: watch::Receiver<bool>,
-    active_rotation_deg: Arc<AtomicU16>,
-    gesture_active: Arc<AtomicBool>,
-    keyframe_notify: Arc<Notify>,
+    state: HidWorkerState,
 ) {
+    if state.mute_phone_speaker.load(Ordering::Acquire) {
+        let _ = hid.set_phone_speaker_muted(true).await;
+    }
     let mut deferred: Option<InputEvent> = None;
     loop {
         if *cancel_rx.borrow() {
@@ -547,6 +755,11 @@ pub async fn run_ios_hid_worker(
             tokio::select! {
                 biased;
                 _ = cancel_rx.changed() => break,
+                _ = state.speaker_notify.notified() => {
+                    let want_mute = state.mute_phone_speaker.load(Ordering::Acquire);
+                    let _ = hid.set_phone_speaker_muted(want_mute).await;
+                    continue;
+                }
                 maybe_ev = input_rx.recv() => match maybe_ev {
                     Some(ev) => ev,
                     None => {
@@ -562,30 +775,30 @@ pub async fn run_ios_hid_worker(
 
         match ev {
             InputEvent::ResetVideo => {
-                keyframe_notify.notify_one();
+                state.keyframe_notify.notify_one();
             }
             other => {
                 let is_nav = matches!(other, InputEvent::Nav(_));
                 if is_nav {
-                    gesture_active.store(true, Ordering::Release);
+                    state.gesture_active.store(true, Ordering::Release);
                 }
                 let ran_nav = hid
                     .handle_event_cancellable(
                         other,
-                        active_rotation_deg.load(Ordering::Acquire),
+                        state.active_rotation_deg.load(Ordering::Acquire),
                         &mut cancel_rx,
                     )
                     .await;
                 if is_nav {
-                    gesture_active.store(false, Ordering::Release);
+                    state.gesture_active.store(false, Ordering::Release);
                 }
                 if ran_nav {
-                    keyframe_notify.notify_one();
+                    state.keyframe_notify.notify_one();
                 }
             }
         }
     }
-    gesture_active.store(false, Ordering::Release);
+    state.gesture_active.store(false, Ordering::Release);
     hid.shutdown().await;
 }
 
@@ -650,8 +863,8 @@ mod tests {
     }
 
     #[test]
-    fn coalesce_nav_replaces_stale_gestures_and_move_keeps_latest() {
-        let (tx, mut rx) = mpsc::channel(8);
+    fn coalesce_nav_replaces_stale_gestures_and_move_keeps_latest_under_backlog() {
+        let (tx, mut rx) = mpsc::channel(16);
         tx.try_send(InputEvent::Nav(NavAction::Home)).unwrap();
         tx.try_send(InputEvent::Nav(NavAction::Home)).unwrap();
         tx.try_send(InputEvent::Nav(NavAction::Home)).unwrap();
@@ -660,28 +873,47 @@ mod tests {
         assert!(matches!(chosen, InputEvent::Nav(NavAction::Home)));
         assert!(deferred.is_none());
 
-        tx.try_send(InputEvent::Touch {
-            phase: TouchPhase::Move,
-            x: 10,
-            y: 10,
-            screen_width: 100,
-            screen_height: 200,
-            touch_simulation: true,
-        })
-        .unwrap();
-        tx.try_send(InputEvent::Touch {
-            phase: TouchPhase::Move,
-            x: 50,
-            y: 60,
-            screen_width: 100,
-            screen_height: 200,
-            touch_simulation: true,
-        })
-        .unwrap();
+        // Short drag stays uncoalesced so swipe velocity/path remain smooth.
+        for y in [10, 20, 30] {
+            tx.try_send(InputEvent::Touch {
+                phase: TouchPhase::Move,
+                x: 10,
+                y,
+                screen_width: 100,
+                screen_height: 200,
+                touch_simulation: true,
+            })
+            .unwrap();
+        }
+        let first = rx.try_recv().unwrap();
+        let (chosen, deferred) = coalesce_input_event(first, &mut rx);
+        assert!(matches!(
+            chosen,
+            InputEvent::Touch {
+                phase: TouchPhase::Move,
+                y: 10,
+                ..
+            }
+        ));
+        assert!(deferred.is_none());
+        while rx.try_recv().is_ok() {}
+
+        // Heavy backlog (> threshold) coalesces to the latest Move without eating Up.
+        for i in 0..8 {
+            tx.try_send(InputEvent::Touch {
+                phase: TouchPhase::Move,
+                x: 50,
+                y: 10 + i * 10,
+                screen_width: 100,
+                screen_height: 200,
+                touch_simulation: true,
+            })
+            .unwrap();
+        }
         tx.try_send(InputEvent::Touch {
             phase: TouchPhase::Up,
             x: 50,
-            y: 60,
+            y: 80,
             screen_width: 100,
             screen_height: 200,
             touch_simulation: true,
@@ -694,7 +926,7 @@ mod tests {
             InputEvent::Touch {
                 phase: TouchPhase::Move,
                 x: 50,
-                y: 60,
+                y: 80,
                 ..
             }
         ));

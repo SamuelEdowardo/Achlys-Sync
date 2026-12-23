@@ -310,20 +310,23 @@ impl DeviceBackend {
     }
 
     pub fn set_audio_volume(&self, volume: f32) {
-        if let Self::Android(b) = self {
-            b.session.set_audio_volume(volume);
+        match self {
+            Self::Android(b) => b.session.set_audio_volume(volume),
+            Self::Ios(b) => b.set_audio_volume(volume),
         }
     }
 
     pub fn set_audio_muted(&self, muted: bool) {
-        if let Self::Android(b) = self {
-            b.session.set_audio_muted(muted);
+        match self {
+            Self::Android(b) => b.session.set_audio_muted(muted),
+            Self::Ios(b) => b.set_audio_muted(muted),
         }
     }
 
     pub fn reload_settings(&self, settings: MirrorSettings) {
-        if let Self::Android(b) = self {
-            b.session.reload_settings(settings);
+        match self {
+            Self::Android(b) => b.session.reload_settings(settings),
+            Self::Ios(b) => b.reload_settings(&settings),
         }
     }
 

@@ -191,6 +191,36 @@ impl CaptureOrientationMode {
     }
 }
 
+/// Saved iOS system audio routing preference.
+/// `PcOnly` lowers the iPhone speaker to 0 via HID Volume Down (`0x0C/0xEA`, 16 steps) because
+/// CoreDevice `audioSystemOutput` is pre-volume on iOS 27.2; Stop/mode-switch restores ~50% via
+/// 8 Volume Up steps since iOS does not expose the exact pre-session volume level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum IosAudioRouting {
+    #[default]
+    PcOnly,
+    PcAndPhone,
+    PhoneOnly,
+}
+
+impl IosAudioRouting {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PcOnly => "Suara di PC saja",
+            Self::PcAndPhone => "Suara di PC dan iPhone",
+            Self::PhoneOnly => "Suara di iPhone saja",
+        }
+    }
+
+    pub fn plays_on_pc(self) -> bool {
+        !matches!(self, Self::PhoneOnly)
+    }
+
+    pub fn mutes_phone_speaker(self) -> bool {
+        matches!(self, Self::PcOnly)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioBufferMode {
     Auto,
@@ -253,6 +283,7 @@ pub struct MirrorSettings {
     pub audio_muted: bool,
     pub audio_output_device: Option<String>,
     pub audio_buffer_mode: AudioBufferMode,
+    pub ios_audio_routing: IosAudioRouting,
     pub connection_preference: ConnectionPreference,
     pub transport_priority: crate::adb::PreferredTransport,
     pub multi_link_offload: bool,
@@ -281,6 +312,7 @@ impl Default for MirrorSettings {
             audio_muted: false,
             audio_output_device: None,
             audio_buffer_mode: AudioBufferMode::Auto,
+            ios_audio_routing: IosAudioRouting::default(),
             connection_preference: ConnectionPreference::Any,
             transport_priority: crate::adb::PreferredTransport::AutoFastestFirst,
             multi_link_offload: true,
@@ -397,5 +429,31 @@ impl MirrorSettings {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, json);
         }
+    }
+}
+
+#[cfg(test)]
+mod ios_routing_tests {
+    use super::*;
+
+    #[test]
+    fn ios_audio_routing_defaults_persists_and_maps_flags() {
+        let def: MirrorSettings = serde_json::from_str("{}").expect("backwards compatible");
+        assert_eq!(def.ios_audio_routing, IosAudioRouting::PcOnly);
+        assert!(def.ios_audio_routing.plays_on_pc());
+        assert!(def.ios_audio_routing.mutes_phone_speaker());
+
+        assert!(IosAudioRouting::PcAndPhone.plays_on_pc());
+        assert!(!IosAudioRouting::PcAndPhone.mutes_phone_speaker());
+
+        let s = MirrorSettings {
+            ios_audio_routing: IosAudioRouting::PhoneOnly,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        let back: MirrorSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ios_audio_routing, IosAudioRouting::PhoneOnly);
+        assert!(!back.ios_audio_routing.plays_on_pc());
+        assert!(!back.ios_audio_routing.mutes_phone_speaker());
     }
 }

@@ -1,9 +1,13 @@
+use crate::ios::audio::{
+    parse_audio_server_status, run_ios_audio_worker, IosAudioConfig, IOS_AUDIO_CHANNELS,
+    IOS_AUDIO_CHANNEL_CAP, IOS_AUDIO_SAMPLE_RATE,
+};
 use crate::ios::ddi::{
     appdata_ddi_target_dir, copy_ddi_to_dir, download_and_verify_ddi, locate_verified_local_ddi,
     lookup_ddi_manifest, DdiCacheValidation, DdiConsentDecision, DdiConsentReason,
     DdiConsentRequest, DdiDownloadError, DDI_REQUIRED_FILES,
 };
-use crate::ios::hid::{run_ios_hid_worker, IosHidBridge};
+use crate::ios::hid::{run_ios_hid_worker, HidWorkerState, IosHidBridge};
 use crate::mirror::decoder::LatestFrameSlot;
 use crate::mirror::protocol::CODEC_ID_H265;
 use crate::mirror::video::{PacketPool, VideoEvent, VideoPacket};
@@ -32,7 +36,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
@@ -64,7 +68,7 @@ const DDI_MOUNT_TIMEOUT: Duration = Duration::from_secs(45);
 const NO_INITIAL_RTP_TIMEOUT: Duration = Duration::from_secs(8);
 const STREAM_SILENT_FATAL_AFTER: Duration = Duration::from_secs(6);
 const STOP_STREAM_TIMEOUT: Duration = Duration::from_millis(500);
-const WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(600);
+const WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(1400);
 const AUX_WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(200);
 const DECODER_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 const THREAD_JOIN_TIMEOUT: Duration = Duration::from_secs(4);
@@ -307,6 +311,12 @@ pub struct IosBackend {
     pending_ddi_consent: PendingDdiConsent,
     /// In-memory pairing cache (never persisted to disk/repo) so rapid unplug/replug avoids re-prompting Trust.
     cached_pairings: Arc<Mutex<HashMap<String, PairingFile>>>,
+    audio_enabled: Arc<AtomicBool>,
+    audio_phone_only: Arc<AtomicBool>,
+    mute_phone_speaker: Arc<AtomicBool>,
+    speaker_notify: Arc<Notify>,
+    audio_volume_bits: Arc<AtomicU32>,
+    audio_muted: Arc<AtomicBool>,
     active: Option<ActiveIosSession>,
 }
 
@@ -327,8 +337,36 @@ impl IosBackend {
             input_tx: Arc::new(Mutex::new(None)),
             pending_ddi_consent: Arc::new(Mutex::new(None)),
             cached_pairings: Arc::new(Mutex::new(HashMap::new())),
+            audio_enabled: Arc::new(AtomicBool::new(true)),
+            audio_phone_only: Arc::new(AtomicBool::new(false)),
+            mute_phone_speaker: Arc::new(AtomicBool::new(true)),
+            speaker_notify: Arc::new(Notify::new()),
+            audio_volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            audio_muted: Arc::new(AtomicBool::new(false)),
             active: None,
         }
+    }
+
+    pub fn set_audio_volume(&self, volume: f32) {
+        self.audio_volume_bits
+            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+    }
+
+    pub fn set_audio_muted(&self, muted: bool) {
+        self.audio_muted.store(muted, Ordering::Release);
+    }
+
+    pub fn reload_settings(&self, settings: &MirrorSettings) {
+        let routing = settings.ios_audio_routing;
+        let phone_only = !routing.plays_on_pc();
+        let pc_enabled = settings.audio_enabled && routing.plays_on_pc();
+        let mute_phone = pc_enabled && routing.mutes_phone_speaker();
+        self.audio_phone_only.store(phone_only, Ordering::Release);
+        self.audio_enabled.store(pc_enabled, Ordering::Release);
+        self.mute_phone_speaker.store(mute_phone, Ordering::Release);
+        self.speaker_notify.notify_one();
+        self.set_audio_volume(settings.audio_volume);
+        self.set_audio_muted(settings.audio_muted);
     }
 
     pub fn pending_ddi_consent(&self) -> Option<DdiConsentRequest> {
@@ -395,6 +433,7 @@ impl IosBackend {
             return;
         }
         let gen = self.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.reload_settings(&settings);
         self.latest_frame.clear();
         self.counters.reset_stream_counters();
 
@@ -406,6 +445,12 @@ impl IosBackend {
         let input_tx_slot = Arc::clone(&self.input_tx);
         let pending_ddi_consent = Arc::clone(&self.pending_ddi_consent);
         let cached_pairings = Arc::clone(&self.cached_pairings);
+        let audio_enabled = Arc::clone(&self.audio_enabled);
+        let audio_phone_only = Arc::clone(&self.audio_phone_only);
+        let mute_phone_speaker = Arc::clone(&self.mute_phone_speaker);
+        let speaker_notify = Arc::clone(&self.speaker_notify);
+        let audio_volume_bits = Arc::clone(&self.audio_volume_bits);
+        let audio_muted = Arc::clone(&self.audio_muted);
         let runtime = self.runtime.clone();
         if let Ok(mut g) = input_tx_slot.lock() {
             *g = None;
@@ -448,6 +493,12 @@ impl IosBackend {
                     input_tx_slot: Arc::clone(&input_tx_slot),
                     pending_ddi_consent: Arc::clone(&pending_ddi_consent),
                     cached_pairings,
+                    audio_enabled,
+                    audio_phone_only,
+                    mute_phone_speaker,
+                    speaker_notify,
+                    audio_volume_bits,
+                    audio_muted,
                     cancel_rx,
                     egui_ctx: egui_ctx.clone(),
                 }));
@@ -707,6 +758,12 @@ struct IosSessionCtx {
     input_tx_slot: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
     pending_ddi_consent: PendingDdiConsent,
     cached_pairings: Arc<Mutex<HashMap<String, PairingFile>>>,
+    audio_enabled: Arc<AtomicBool>,
+    audio_phone_only: Arc<AtomicBool>,
+    mute_phone_speaker: Arc<AtomicBool>,
+    speaker_notify: Arc<Notify>,
+    audio_volume_bits: Arc<AtomicU32>,
+    audio_muted: Arc<AtomicBool>,
     cancel_rx: watch::Receiver<bool>,
     egui_ctx: egui::Context,
 }
@@ -725,6 +782,12 @@ async fn run_ios_session(ctx: IosSessionCtx) -> Result<(), (&'static str, String
         input_tx_slot,
         pending_ddi_consent,
         cached_pairings,
+        audio_enabled,
+        audio_phone_only,
+        mute_phone_speaker,
+        speaker_notify,
+        audio_volume_bits,
+        audio_muted,
         mut cancel_rx,
         egui_ctx,
     } = ctx;
@@ -1509,7 +1572,21 @@ async fn run_ios_session(ctx: IosSessionCtx) -> Result<(), (&'static str, String
     else {
         return Ok(());
     };
-    audio_start_res.map_err(|e| ("display", format!("audio start_media_stream failed: {e:?}")))?;
+    let audio_start_ans = audio_start_res
+        .map_err(|e| ("display", format!("audio start_media_stream failed: {e:?}")))?;
+    let audio_info = parse_audio_server_status(&audio_start_ans);
+    let mut sender_audio_port = audio_info.sender_port;
+    let mut remote_audio_ssrc = audio_info.remote_ssrc;
+    let audio_pt = audio_info.payload_type;
+    info!(
+        "[stage=audio] negotiated (gen={gen}, mode={}, pt={}, sample_rate={}, ch={}, codec=AAC-ELD-480, sender_port={}, remote_ssrc={:#x})",
+        audio_info.audio_stream_mode,
+        audio_pt,
+        IOS_AUDIO_SAMPLE_RATE,
+        IOS_AUDIO_CHANNELS,
+        sender_audio_port,
+        remote_audio_ssrc
+    );
 
     let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
     let our_ssrc = uuid::Uuid::new_v4().as_u128() as u32;
@@ -1697,29 +1774,68 @@ async fn run_ios_session(ctx: IosSessionCtx) -> Result<(), (&'static str, String
         hid_bridge.is_some(),
         session_started.elapsed().as_secs_f64() * 1000.0
     );
-    let audio_note = match &hid_bridge {
-        Some(h) if h.has_indigo_buttons() => "iOS audio deferred (HID touch/keyboard/Home active)",
-        Some(h) if h.has_button_surface() => {
-            "iOS audio deferred (HID touch/keyboard active; Indigo Home unavailable)"
-        }
-        Some(_) => "iOS audio deferred (HID touch/keyboard active; Home button unsupported)",
-        None => "iOS audio deferred (HID unavailable)",
-    };
-
     let gesture_active = Arc::new(AtomicBool::new(false));
     let keyframe_notify = Arc::new(Notify::new());
     let (worker_cancel_tx, worker_cancel_rx) = watch::channel(false);
+
+    // Spawn isolated iOS system audio pipeline (AAC-ELD 48kHz stereo -> FFmpeg -> CPAL).
+    // Any audio init/decode failure stays strictly inside this task and never kills video.
+    let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>(IOS_AUDIO_CHANNEL_CAP);
+    let audio_status_slot = Arc::new(Mutex::new((false, None::<String>)));
+    let audio_task = {
+        let cancel_audio = worker_cancel_rx.clone();
+        let snap_audio = snapshot_tx.clone();
+        let ctx_audio = egui_ctx.clone();
+        let gen_audio = Arc::clone(&session_gen);
+        let slot_audio = Arc::clone(&audio_status_slot);
+        let audio_cfg = IosAudioConfig {
+            enabled: Arc::clone(&audio_enabled),
+            routing_phone_only: Arc::clone(&audio_phone_only),
+            volume_bits: Arc::clone(&audio_volume_bits),
+            muted: Arc::clone(&audio_muted),
+            preferred_output_device: settings.audio_output_device.clone(),
+            buffer_mode: settings.audio_buffer_mode,
+            counters: Arc::clone(&counters),
+            expected_payload_type: audio_pt,
+            session_gen: gen,
+        };
+        tokio::spawn(run_ios_audio_worker(
+            audio_rx,
+            audio_cfg,
+            cancel_audio,
+            move |active, note| {
+                if let Ok(mut g) = slot_audio.lock() {
+                    *g = (active, note.clone());
+                }
+                if is_stale_gen(&gen_audio, gen) {
+                    return;
+                }
+                let mut snap = snap_audio.borrow().clone();
+                if matches!(snap.phase, SessionPhase::Active) {
+                    snap.metrics.audio_active = active;
+                    snap.metrics.audio_transport = active.then_some(TransportKind::Usb);
+                    snap.metrics.audio_note = note;
+                    let _ = snap_audio.send(snap);
+                    ctx_audio.request_repaint();
+                }
+            },
+        ))
+    };
 
     let hid_task = if let Some(hid) = hid_bridge {
         if let Ok(mut g) = input_tx_slot.lock() {
             *g = Some(input_tx.clone());
         }
-        let rot_hid = Arc::clone(&active_rotation_deg);
-        let ga_hid = Arc::clone(&gesture_active);
-        let kf_hid = Arc::clone(&keyframe_notify);
         let cancel_hid = worker_cancel_rx.clone();
+        let state_hid = HidWorkerState {
+            active_rotation_deg: Arc::clone(&active_rotation_deg),
+            gesture_active: Arc::clone(&gesture_active),
+            keyframe_notify: Arc::clone(&keyframe_notify),
+            mute_phone_speaker: Arc::clone(&mute_phone_speaker),
+            speaker_notify: Arc::clone(&speaker_notify),
+        };
         Some(tokio::spawn(run_ios_hid_worker(
-            hid, input_rx, cancel_hid, rot_hid, ga_hid, kf_hid,
+            hid, input_rx, cancel_hid, state_hid,
         )))
     } else {
         drop(input_rx);
@@ -1802,6 +1918,10 @@ async fn run_ios_session(ctx: IosSessionCtx) -> Result<(), (&'static str, String
         })
     };
 
+    let (init_audio_active, init_audio_note) = audio_status_slot
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or((false, None));
     publish_phase(
         &snapshot_tx,
         &egui_ctx,
@@ -1813,11 +1933,13 @@ async fn run_ios_session(ctx: IosSessionCtx) -> Result<(), (&'static str, String
             serial: udid.clone(),
             transport_type: TransportKind::Usb,
             video_transport: Some(TransportKind::Usb),
+            audio_transport: init_audio_active.then_some(TransportKind::Usb),
+            audio_active: init_audio_active,
             video_codec_label: "H.265 (HEVC)".into(),
             video_width: initial_disp_w,
             video_height: initial_disp_h,
             video_rotation_deg: initial_rot,
-            audio_note: Some(audio_note.into()),
+            audio_note: init_audio_note,
             ..Default::default()
         },
     );
@@ -1836,6 +1958,12 @@ async fn run_ios_session(ctx: IosSessionCtx) -> Result<(), (&'static str, String
     let mut frames_acked: u16 = 0;
     let mut last_sr_ntp: u32 = 0;
     let mut last_sr_at: Option<Instant> = None;
+    let our_audio_ssrc = our_ssrc.wrapping_add(1);
+    let mut audio_last_sr_ntp: u32 = 0;
+    let mut audio_last_sr_at: Option<Instant> = None;
+    let mut audio_base_seq: Option<u16> = None;
+    let mut audio_highest_seq: u32 = 0;
+    let mut audio_pkts_dropped: u64 = 0;
     let mut last_rtp_at: Option<Instant> = None;
     let start_instant = Instant::now();
 
@@ -1892,15 +2020,43 @@ async fn run_ios_session(ctx: IosSessionCtx) -> Result<(), (&'static str, String
                 }
             }
             audio_dg = audio_udp.recv() => {
-                // Drain audio UDP datagrams in Phase 2A so tunnel buffers stay clear.
-                if let Err(e) = audio_dg {
-                    let usb_ok = crate::ios::is_usb_device_attached(&udid).await;
-                    warn!(
-                        "iOS audio UDP stream closed: {e:?} (gen={gen}, usb_attached={usb_ok}, last_rtp_age_ms={})",
-                        last_rtp_at.map(|t| t.elapsed().as_millis()).unwrap_or(0)
-                    );
-                    stream_err = Some(("display", format!("iOS audio UDP stream closed: {e:?}")));
-                    break;
+                let dg = match audio_dg {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let usb_ok = crate::ios::is_usb_device_attached(&udid).await;
+                        warn!(
+                            "iOS audio UDP stream closed: {e:?} (gen={gen}, usb_attached={usb_ok}, last_rtp_age_ms={})",
+                            last_rtp_at.map(|t| t.elapsed().as_millis()).unwrap_or(0)
+                        );
+                        stream_err = Some(("display", format!("iOS audio UDP stream closed: {e:?}")));
+                        break;
+                    }
+                };
+                if dg.source_port != 0 && dg.source_port != sender_audio_port {
+                    sender_audio_port = dg.source_port;
+                }
+                if is_rtcp(&dg.data) {
+                    if let Some(sr) = SenderReport::parse_first(&dg.data) {
+                        if remote_audio_ssrc == 0 {
+                            remote_audio_ssrc = sr.ssrc;
+                        }
+                        audio_last_sr_ntp = sr.ntp_middle;
+                        audio_last_sr_at = Some(Instant::now());
+                    }
+                    continue;
+                }
+                if let Some(pkt) = RtpPacket::parse(&dg.data) {
+                    if remote_audio_ssrc == 0 {
+                        remote_audio_ssrc = pkt.ssrc;
+                    }
+                    let seq_base = *audio_base_seq.get_or_insert(pkt.sequence_number);
+                    let rel_seq = pkt.sequence_number.wrapping_sub(seq_base) as u32;
+                    if rel_seq >= audio_highest_seq {
+                        audio_highest_seq = rel_seq;
+                    }
+                }
+                if audio_tx.try_send(dg.data).is_err() {
+                    audio_pkts_dropped = audio_pkts_dropped.saturating_add(1);
                 }
             }
             video_dg = video_udp.recv() => {
@@ -2093,6 +2249,22 @@ async fn run_ios_session(ctx: IosSessionCtx) -> Result<(), (&'static str, String
                         break;
                     }
                 }
+                if sender_audio_port != 0 && remote_audio_ssrc != 0 {
+                    let audio_dlsr = audio_last_sr_at
+                        .map(|t| (t.elapsed().as_secs_f64() * 65536.0) as u32)
+                        .unwrap_or(0);
+                    let audio_blocks = vec![ReportBlock {
+                        source_ssrc: remote_audio_ssrc,
+                        highest_seq: audio_highest_seq,
+                        lsr: audio_last_sr_ntp,
+                        dlsr: audio_dlsr,
+                        ..Default::default()
+                    }];
+                    let audio_liveness = build_liveness(our_audio_ssrc, &cname, &audio_blocks);
+                    if let Err(e) = audio_udp.send_to(sender_audio_port, audio_liveness).await {
+                        debug!("Non-fatal iOS audio RTCP liveness send warning: {e:?}");
+                    }
+                }
             }
             _ = recovery_tick.tick() => {
                 if sender_video_port == 0 || remote_ssrc == 0 {
@@ -2173,7 +2345,7 @@ async fn run_ios_session(ctx: IosSessionCtx) -> Result<(), (&'static str, String
                     last_hb_at = Instant::now();
                     let (dw, dh) = last_dec_dims.lock().map(|g| *g).unwrap_or((0, 0));
                     info!(
-                        "[hb gen={gen}] rtp={rtp_pkts_total} au={aus_emitted_total} dec={} ren={} slot_seq={} drop_stale={} drop_bp={} dec_err={} gl_reset={} hw_fb={} last_rtp_age_ms={} dims={dw}x{dh} port={sender_video_port} ssrc={remote_ssrc:#x}",
+                        "[hb gen={gen}] rtp={rtp_pkts_total} au={aus_emitted_total} dec={} ren={} slot_seq={} drop_stale={} drop_bp={} dec_err={} gl_reset={} hw_fb={} aud_dec={} aud_err={} aud_drop={} last_rtp_age_ms={} dims={dw}x{dh} port={sender_video_port} ssrc={remote_ssrc:#x}",
                         totals.video_frames_decoded,
                         totals.video_frames_rendered,
                         latest_frame.last_seq(),
@@ -2182,6 +2354,9 @@ async fn run_ios_session(ctx: IosSessionCtx) -> Result<(), (&'static str, String
                         totals.video_decoder_errors,
                         totals.video_gl_resets,
                         totals.video_hw_fallbacks,
+                        totals.audio_packets_decoded,
+                        totals.audio_decode_errors,
+                        audio_pkts_dropped,
                         last_rtp_at.map(|t| t.elapsed().as_millis()).unwrap_or(0),
                     );
                 }
@@ -2203,6 +2378,14 @@ async fn run_ios_session(ctx: IosSessionCtx) -> Result<(), (&'static str, String
     }
     let _ = worker_cancel_tx.send(true);
     drop(input_tx);
+    drop(audio_tx);
+    let mut audio_task = audio_task;
+    if tokio::time::timeout(AUX_WORKER_STOP_TIMEOUT, &mut audio_task)
+        .await
+        .is_err()
+    {
+        audio_task.abort();
+    }
     if let Some(mut task) = hid_task {
         if tokio::time::timeout(WORKER_STOP_TIMEOUT, &mut task)
             .await

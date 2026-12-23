@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod ddi;
 pub mod hid;
 pub mod session;

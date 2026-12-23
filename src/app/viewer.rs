@@ -55,6 +55,9 @@ impl AchlysSyncApp {
                         };
 
                         if self.privacy_shield {
+                            if let Some(ref mut ctrl) = self.input_controller {
+                                ctrl.release_pointer_if_down();
+                            }
                             self.render_privacy_shield_overlay(
                                 ui,
                                 ctx,
@@ -86,6 +89,8 @@ impl AchlysSyncApp {
                                 if let Some(ref mut ctrl) = self.input_controller {
                                     ctrl.handle_viewer_input(ui, &response, content, aw, ah);
                                 }
+                            } else if let Some(ref mut ctrl) = self.input_controller {
+                                ctrl.release_pointer_if_down();
                             }
                         } else {
                             ui.centered_and_justified(|ui| {
@@ -647,7 +652,7 @@ impl AchlysSyncApp {
                 }
             });
 
-            // Row 2: Audio controls (Android only), optional transport switch, and Perf drawer toggle.
+            // Row 2: Audio controls (Android & iOS), optional Android transport switch, and Perf drawer toggle.
             let alternate_transport = if is_ios {
                 None
             } else {
@@ -662,9 +667,6 @@ impl AchlysSyncApp {
             };
 
             let audio_and_link = |app: &mut Self, ui: &mut egui::Ui| {
-                if is_ios {
-                    return;
-                }
                 let audio_toggle_label = if app.settings.audio_enabled {
                     "Audio: On"
                 } else {
@@ -675,8 +677,13 @@ impl AchlysSyncApp {
                 } else {
                     ToggleStyle::Inactive
                 };
+                let audio_hover = if is_ios {
+                    "Toggle live iOS system audio forwarding"
+                } else {
+                    "Toggle live Android audio forwarding (Android 11+)"
+                };
                 if toggle_button(ui, audio_style, audio_toggle_label, pal, true)
-                    .on_hover_text("Toggle live Android audio forwarding (Android 11+)")
+                    .on_hover_text(audio_hover)
                     .clicked()
                 {
                     app.settings.audio_enabled = !app.settings.audio_enabled;
@@ -687,7 +694,42 @@ impl AchlysSyncApp {
                     app.session.reload_settings(app.settings.clone());
                 }
 
-                if app.settings.audio_enabled {
+                if is_ios {
+                    egui::ComboBox::from_id_salt("ios_audio_routing_toolbar")
+                        .selected_text(app.settings.ios_audio_routing.label())
+                        .width(175.0)
+                        .show_ui(ui, |ui| {
+                            for route in [
+                                crate::state::IosAudioRouting::PcOnly,
+                                crate::state::IosAudioRouting::PcAndPhone,
+                                crate::state::IosAudioRouting::PhoneOnly,
+                            ] {
+                                let resp = ui.selectable_value(
+                                    &mut app.settings.ios_audio_routing,
+                                    route,
+                                    route.label(),
+                                );
+                                let resp = if matches!(
+                                    route,
+                                    crate::state::IosAudioRouting::PcOnly
+                                ) {
+                                    resp.on_hover_text(
+                                        "Menurunkan speaker iPhone ke 0 via HID (audio PC tetap penuh). Saat Stop / ganti mode, volume dinaikkan kembali ke ~50% karena iOS tidak mengizinkan pembacaan volume asal.",
+                                    )
+                                } else {
+                                    resp
+                                };
+                                if resp.changed() {
+                                    app.persist_settings();
+                                    app.session.reload_settings(app.settings.clone());
+                                }
+                            }
+                        });
+                }
+
+                if app.settings.audio_enabled
+                    && (!is_ios || app.settings.ios_audio_routing.plays_on_pc())
+                {
                     let mute_label = if app.settings.audio_muted {
                         "Unmute"
                     } else {
@@ -778,7 +820,15 @@ impl AchlysSyncApp {
             }
 
             ui.separator();
-            render_telemetry_footer(ui, pal, self.settings.audio_enabled, is_ios, session_snap);
+            render_telemetry_footer(
+                ui,
+                pal,
+                self.settings.audio_enabled,
+                self.settings.audio_muted,
+                self.settings.ios_audio_routing,
+                is_ios,
+                session_snap,
+            );
 
             if self.show_perf_metrics {
                 self.render_perf_metrics_strip(ui, pal, session_snap);
@@ -823,14 +873,20 @@ impl AchlysSyncApp {
                 .wrap(),
             );
 
-            if self.settings.audio_enabled && !self.session.is_ios() {
+            if self.settings.audio_enabled {
+                let codec_name = if self.session.is_ios() {
+                    "AAC-ELD"
+                } else {
+                    "Opus"
+                };
                 let audio_line = format!(
-                    "Audio: {:.1} ms est. latency | {}% ringbuf | Underruns {} | Overflows {} | Trimmed {} | Opus dec {:.2} ms",
+                    "Audio: {:.1} ms est. latency | {}% ringbuf | Underruns {} | Overflows {} | Trimmed {} | {} dec {:.2} ms",
                     rates.audio_latency_ms,
                     totals.audio_occupancy_pct,
                     totals.audio_underruns,
                     totals.audio_overflows,
                     totals.audio_trimmed_frames,
+                    codec_name,
                     rates.audio_decode_ms,
                 );
                 ui.add(
@@ -921,26 +977,33 @@ fn render_telemetry_footer(
     ui: &mut egui::Ui,
     pal: &Palette,
     audio_enabled: bool,
+    audio_muted: bool,
+    ios_routing: crate::state::IosAudioRouting,
     is_ios: bool,
     session_snap: &SessionSnapshot,
 ) {
-    let audio_status = if is_ios {
-        session_snap
-            .metrics
-            .audio_note
-            .as_ref()
-            .map(|note| (pal.text_secondary, note.clone()))
-    } else if !audio_enabled {
+    let audio_status = if !audio_enabled {
         Some((pal.text_secondary, "Audio off".to_string()))
     } else if let Some(ref note) = session_snap.metrics.audio_note {
-        Some((pal.status_warn, note.clone()))
-    } else if session_snap.metrics.audio_active {
-        let audio_tag = if session_snap.metrics.multi_link_active {
-            "Audio live (Wi-Fi)"
+        let col = if note == "Audio: iPhone saja" {
+            pal.text_secondary
         } else {
-            "Audio live"
+            pal.status_warn
         };
-        Some((pal.status_ok, audio_tag.to_string()))
+        Some((col, note.clone()))
+    } else if session_snap.metrics.audio_active {
+        if audio_muted {
+            Some((pal.text_secondary, "Audio muted".to_string()))
+        } else {
+            let audio_tag = if is_ios && ios_routing.mutes_phone_speaker() {
+                "Audio: PC saja"
+            } else if !is_ios && session_snap.metrics.multi_link_active {
+                "Audio live (Wi-Fi)"
+            } else {
+                "Audio live"
+            };
+            Some((pal.status_ok, audio_tag.to_string()))
+        }
     } else {
         None
     };

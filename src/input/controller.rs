@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 pub use crate::state::backend::NavAction;
 
@@ -170,6 +170,8 @@ pub struct InputController {
     ios_mode: bool,
     last_android_pos: Option<(i32, i32)>,
     last_screen_size: (u16, u16),
+    drag_move_count: u32,
+    drag_start_pos: Option<(i32, i32)>,
 }
 
 impl InputController {
@@ -183,6 +185,8 @@ impl InputController {
             ios_mode: false,
             last_android_pos: None,
             last_screen_size: (1, 1),
+            drag_move_count: 0,
+            drag_start_pos: None,
         }
     }
 
@@ -195,12 +199,29 @@ impl InputController {
     }
 
     pub fn set_input_locked(&mut self, locked: bool) {
-        if locked && !self.input_locked && self.primary_down {
+        if locked && !self.input_locked {
+            self.release_pointer_if_down();
+        }
+        self.input_locked = locked;
+    }
+
+    /// Releases any held touch contact cleanly and clears drag bookkeeping so state never sticks
+    /// across lock, rotation/resize, overlay hover, privacy shield, or view changes.
+    pub fn release_pointer_if_down(&mut self) {
+        if self.primary_down {
             let pos = self.last_android_pos.unwrap_or((0, 0));
+            if self.ios_mode {
+                let start = self.drag_start_pos.take().unwrap_or(pos);
+                info!(
+                    "iOS input pointer FORCED UP ({},{}) -> ({},{}) moves={}",
+                    start.0, start.1, pos.0, pos.1, self.drag_move_count
+                );
+            }
             self.send_touch(TouchPhase::Up, pos);
             self.primary_down = false;
         }
-        self.input_locked = locked;
+        self.drag_start_pos = None;
+        self.drag_move_count = 0;
     }
 
     pub fn is_input_locked(&self) -> bool {
@@ -261,6 +282,9 @@ impl InputController {
         }
         let sw = android_w.min(u16::MAX as u32) as u16;
         let sh = android_h.min(u16::MAX as u32) as u16;
+        if self.primary_down && self.last_screen_size != (sw, sh) {
+            self.release_pointer_if_down();
+        }
         self.last_screen_size = (sw, sh);
 
         if self.input_locked {
@@ -305,21 +329,44 @@ impl InputController {
 
         if primary_pressed {
             response.request_focus();
+            if self.primary_down {
+                self.release_pointer_if_down();
+            }
             if let Some(pos) = mapped {
                 self.primary_down = true;
                 self.last_android_pos = Some(pos);
+                self.drag_start_pos = Some(pos);
+                self.drag_move_count = 0;
+                if self.ios_mode {
+                    info!(
+                        "iOS input pointer DOWN at ({}, {}) screen={}x{}",
+                        pos.0, pos.1, self.last_screen_size.0, self.last_screen_size.1
+                    );
+                }
                 self.send_touch(TouchPhase::Down, pos);
+            } else if self.ios_mode {
+                warn!("iOS input pointer DOWN ignored: cursor outside mapped content rect");
             }
         } else if self.primary_down && primary_is_down {
             if let Some(pos) = mapped.or(clamped_during_drag) {
                 if self.last_android_pos != Some(pos) {
                     self.last_android_pos = Some(pos);
+                    self.drag_move_count = self.drag_move_count.saturating_add(1);
                     self.send_touch(TouchPhase::Move, pos);
                 }
             }
         } else if self.primary_down && !primary_is_down {
             self.primary_down = false;
             let pos = mapped.or(self.last_android_pos).unwrap_or((0, 0));
+            if self.ios_mode {
+                let start = self.drag_start_pos.take().unwrap_or(pos);
+                info!(
+                    "iOS input pointer UP ({},{}) -> ({},{}) moves={}",
+                    start.0, start.1, pos.0, pos.1, self.drag_move_count
+                );
+            }
+            self.drag_start_pos = None;
+            self.drag_move_count = 0;
             self.send_touch(TouchPhase::Up, pos);
         } else if !self.ios_mode && !self.touch_simulation && response.hovered() {
             if let Some(pos) = mapped {
@@ -823,6 +870,146 @@ mod tests {
         // viewer bottom-left (0, 1) -> panel top-left (0, 0).
         assert_eq!(map_screen_to_hid_u16(0, 0, 2544, 1184, 270), (u16::MAX, 0));
         assert_eq!(map_screen_to_hid_u16(0, 1183, 2544, 1184, 270), (0, 0));
+    }
+
+    #[test]
+    fn ios_viewer_drag_emits_down_moves_and_up_in_order() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut ctrl = InputController::new(tx);
+        ctrl.set_ios_mode(true);
+        let ctx = egui::Context::default();
+        let rect = ContentRect {
+            left: 100.0,
+            top: 50.0,
+            width: 300.0,
+            height: 600.0,
+        };
+        let frames: Vec<Vec<egui::Event>> = vec![
+            vec![
+                egui::Event::PointerMoved(egui::pos2(250.0, 450.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(250.0, 450.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(egui::pos2(250.0, 380.0))],
+            vec![egui::Event::PointerMoved(egui::pos2(250.0, 300.0))],
+            vec![egui::Event::PointerMoved(egui::pos2(250.0, 220.0))],
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(250.0, 220.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ];
+        let mut run_frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(800.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut diag = (false, false, false, false);
+            let mut out = ctx.run_ui(input, |ui| {
+                let response = ui.interact(
+                    rect.to_egui_rect(),
+                    ui.scope_id().with("mirror_surface"),
+                    egui::Sense::click_and_drag(),
+                );
+                diag = (
+                    response.is_pointer_button_down_on(),
+                    response.hovered(),
+                    ui.input(|i| i.pointer.primary_pressed()),
+                    ui.input(|i| i.pointer.primary_down()),
+                );
+                ctrl.handle_viewer_input(ui, &response, rect, 1184, 2576);
+            });
+            out.textures_delta.clear();
+            diag
+        };
+        // Warm-up layout frame so egui knows mirror_surface exists.
+        let _ = run_frame(vec![]);
+        let diags: Vec<_> = frames.into_iter().map(run_frame).collect();
+
+        let mut phases = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let InputEvent::Touch { phase, x, y, .. } = ev {
+                phases.push((phase, x, y));
+            }
+        }
+        assert!(
+            matches!(phases.first(), Some((TouchPhase::Down, _, _))),
+            "expected Down first, got {phases:?} | diags={diags:?}"
+        );
+        assert!(
+            matches!(phases.last(), Some((TouchPhase::Up, _, _))),
+            "expected Up last, got {phases:?}"
+        );
+        let moves: Vec<_> = phases
+            .iter()
+            .filter(|(p, _, _)| *p == TouchPhase::Move)
+            .collect();
+        assert_eq!(moves.len(), 3, "expected 3 Move events, got {phases:?}");
+        assert!(moves[0].2 > moves[1].2 && moves[1].2 > moves[2].2);
+    }
+
+    #[test]
+    fn input_controller_clears_pointer_state_on_lock_and_resize() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut ctrl = InputController::new(tx);
+        ctrl.set_ios_mode(true);
+        ctrl.last_screen_size = (1184, 2576);
+        ctrl.primary_down = true;
+        ctrl.last_android_pos = Some((400, 900));
+
+        ctrl.set_input_locked(true);
+        assert!(!ctrl.primary_down);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(InputEvent::Touch {
+                phase: TouchPhase::Up,
+                x: 400,
+                y: 900,
+                ..
+            })
+        ));
+        ctrl.set_input_locked(false);
+
+        ctrl.primary_down = true;
+        ctrl.last_android_pos = Some((300, 700));
+        let ctx = egui::Context::default();
+        let rect = ContentRect {
+            left: 0.0,
+            top: 0.0,
+            width: 400.0,
+            height: 200.0,
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let response = ui.interact(
+                rect.to_egui_rect(),
+                ui.scope_id().with("mirror_surface"),
+                egui::Sense::click_and_drag(),
+            );
+            ctrl.handle_viewer_input(ui, &response, rect, 2576, 1184);
+        });
+        out.textures_delta.clear();
+        assert!(!ctrl.primary_down);
+        assert_eq!(ctrl.last_screen_size, (2576, 1184));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(InputEvent::Touch {
+                phase: TouchPhase::Up,
+                x: 300,
+                y: 700,
+                screen_width: 1184,
+                screen_height: 2576,
+                ..
+            })
+        ));
     }
 
     #[test]

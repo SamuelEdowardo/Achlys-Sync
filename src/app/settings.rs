@@ -271,6 +271,38 @@ impl AchlysSyncApp {
                 outcome.dirty = true;
                 outcome.live_audio_changed = true;
             }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("iOS Audio Routing:");
+                egui::ComboBox::from_id_salt("ios_audio_routing_settings")
+                    .selected_text(self.settings.ios_audio_routing.label())
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for route in [
+                            crate::state::IosAudioRouting::PcOnly,
+                            crate::state::IosAudioRouting::PcAndPhone,
+                            crate::state::IosAudioRouting::PhoneOnly,
+                        ] {
+                            let resp = ui.selectable_value(
+                                &mut self.settings.ios_audio_routing,
+                                route,
+                                route.label(),
+                            );
+                            let resp =
+                                if matches!(route, crate::state::IosAudioRouting::PcOnly) {
+                                    resp.on_hover_text(
+                                        "Menurunkan speaker iPhone ke 0 via HID (audio PC tetap penuh). Saat Stop / ganti mode, volume dinaikkan kembali ke ~50% karena iOS tidak mengizinkan pembacaan volume asal.",
+                                    )
+                                } else {
+                                    resp
+                                };
+                            if resp.changed() {
+                                outcome.dirty = true;
+                                outcome.live_audio_changed = true;
+                            }
+                        }
+                    });
+            });
             ui.add_enabled_ui(self.settings.audio_enabled, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {

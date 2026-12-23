@@ -2,6 +2,32 @@
 
 All notable changes to **Achlys Sync** are documented in this file.
 
+## [0.5.0] - 2026-12-23
+
+Added native **iPhone / iOS (USB, iOS 17+)** mirroring, control, explicit DDI downloader, and system audio routing alongside the existing Android backend. Android behavior, toolbar, Tri-Link/Dual-Link, and audio remain unchanged.
+
+### iOS Mirroring Backend (`src/ios/`)
+- **USB CoreDevice `DisplayService` Streaming:** Plaintext HEVC (H.265) video over RemoteXPC tunnel (`idevice =0.1.68`, isolated to `src/ios/`) decoded into the shared `LatestFrameSlot` via FFmpeg (D3D11VA/DXVA2) and OpenGL YUV/NV12 shader renderer.
+- **AMFI Developer Mode Check & Reveal:** Detects Developer Mode status and sends reveal requests via `com.apple.amfi.lockdown` with clear UI guidance.
+- **Persistent Per-User Pairing & Auto-Reconnect:** Stores pairing records per-user under `%APPDATA%\AchlysSync\pairing\` with restricted ACLs, detects USB unplug/replug automatically, and recovers sessions without re-prompting Trust.
+- **Explicit DDI Downloader & Manual Import (`src/ios/ddi.rs`):** Consent modal before downloading (source, size, `%APPDATA%\AchlysSync\ddi\<build>\`, TSS note), streaming HTTPS `.part` downloads with SHA-256 + size verification and atomic rename, plus Win32 folder picker for manual DDI import (`IFileOpenDialog`).
+- **HID Control & Live Rotation (`src/ios/hid.rs`, `src/input/controller.rs`):** Touch/swipe/drag, keyboard typing, and Indigo Home button (Back/Recent omitted in iOS mode), `SpringBoardServices` live orientation polling with portrait/landscape inverse coordinate mapping, and pointer state cleanup guards across lock, rotation/resize, overlay hover, and privacy shield.
+- **Swipe Reliability Fixes:** Release at actual `Up` coordinate, send final `CONTACT` before `RELEASE` (matching `idevice::drag`), release orphaned contacts before new `DOWN`, and log `dropped_moves`.
+
+### iOS System Audio & Routing (`src/ios/audio.rs`, `src/mirror/ffmpeg_bridge.c`)
+- **AAC-ELD 48 kHz Stereo Pipeline:** Extended `ffmpeg_bridge.c` with `rm_audio_decoder_create_ext` for raw AAC-ELD (`PT=101`, `AudioSpecificConfig=[0xF8, 0xE6, 0x50, 0x00]`, 480 samples / 10 ms) feeding the shared `cpal` `AudioPlayer` with drift high-watermark trimming and isolated error handling (audio failures never kill video).
+- **Audio Routing Modes (Saved in `settings.json`):**
+  - **Suara di PC saja** *(default)*: lowers iPhone speaker to 0 via HID Volume Down (`0x0C/0xEA` × 16) while keeping pre-volume PC audio at full level; restores ~50% (Volume Up × 8) on Stop/mode switch.
+  - **Suara di PC dan iPhone**: audio plays on both.
+  - **Suara di iPhone saja**: PC mirror audio stopped while iPhone plays normally.
+- Shared `Audio: On/Off`, `Mute`/`Unmute`, `Vol` slider, `Ctrl+M` shortcut, honest footer audio status, and `AAC-ELD` telemetry in **Perf**.
+
+### Verification
+- `cargo fmt --check`: passed (0 diffs)
+- `cargo clippy --all-targets -- -D warnings`: passed (0 warnings)
+- `cargo test`: **51/51** passed (`27` lib, `15` core, `9` reliability)
+- Physically verified on iPhone 12 (`iOS 27.2`, `24B119`, Lightning USB): video, swipe, audio, and `Suara di PC saja` routing confirmed.
+
 ## [0.4.0] - 2026-12-05
 
 Reliability, performance instrumentation, security hardening, and release quality update. Strictly offline-first with zero telemetry, cloud, or web dependencies.

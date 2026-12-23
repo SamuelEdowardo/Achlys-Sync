@@ -510,11 +510,7 @@ impl AchlysSyncApp {
             if i.consume_key(ctrl_shift, egui::Key::T) {
                 toggle_top = true;
             }
-            if is_active
-                && !is_ios
-                && self.settings.audio_enabled
-                && i.consume_key(ctrl_only, egui::Key::M)
-            {
+            if is_active && self.settings.audio_enabled && i.consume_key(ctrl_only, egui::Key::M) {
                 toggle_mute = true;
             }
         });
@@ -552,6 +548,11 @@ impl AchlysSyncApp {
         }
         if toggle_privacy {
             self.privacy_shield = !self.privacy_shield;
+            if self.privacy_shield {
+                if let Some(ref mut ctrl) = self.input_controller {
+                    ctrl.release_pointer_if_down();
+                }
+            }
         }
         if paste_clip {
             if let Some(text) = read_windows_clipboard_utf8() {

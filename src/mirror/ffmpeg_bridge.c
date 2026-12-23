@@ -677,13 +677,19 @@ typedef struct RmAudioDecoder {
     AVFrame *frame;
     AVPacket *pkt;
     struct SwrContext *swr;
+    uint8_t *owned_extradata;
     int target_sample_rate;
     int swr_in_fmt;
     int swr_in_rate;
     int swr_in_channels;
 } RmAudioDecoder;
 
-RmAudioDecoder *rm_audio_decoder_create(int target_sample_rate, char *err_buf, int err_len) {
+#define RM_AUDIO_CODEC_OPUS 0
+#define RM_AUDIO_CODEC_AAC 1
+
+RmAudioDecoder *rm_audio_decoder_create_ext(int codec_kind, int in_sample_rate, int in_channels,
+                                            const uint8_t *extradata, int extradata_len,
+                                            int target_sample_rate, char *err_buf, int err_len) {
     if (rm_ffmpeg_init(err_buf, err_len) != 0) {
         return NULL;
     }
@@ -691,10 +697,31 @@ RmAudioDecoder *rm_audio_decoder_create(int target_sample_rate, char *err_buf, i
     if (target_sample_rate <= 0) {
         target_sample_rate = 48000;
     }
+    if (in_sample_rate <= 0) {
+        in_sample_rate = 48000;
+    }
+    if (in_channels != 1 && in_channels != 2) {
+        in_channels = 2;
+    }
 
-    const AVCodec *codec = g_ff.avcodec_find_decoder(AV_CODEC_ID_OPUS);
+    enum AVCodecID codec_id;
+    const char *codec_name;
+    if (codec_kind == RM_AUDIO_CODEC_OPUS) {
+        codec_id = AV_CODEC_ID_OPUS;
+        codec_name = "Opus";
+    } else if (codec_kind == RM_AUDIO_CODEC_AAC) {
+        codec_id = AV_CODEC_ID_AAC;
+        codec_name = "AAC";
+    } else {
+        write_err(err_buf, err_len, "Unsupported audio codec kind");
+        return NULL;
+    }
+
+    const AVCodec *codec = g_ff.avcodec_find_decoder(codec_id);
     if (!codec) {
-        write_err(err_buf, err_len, "Opus decoder not available in FFmpeg build");
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s decoder not available in FFmpeg build", codec_name);
+        write_err(err_buf, err_len, msg);
         return NULL;
     }
 
@@ -716,15 +743,43 @@ RmAudioDecoder *rm_audio_decoder_create(int target_sample_rate, char *err_buf, i
         return NULL;
     }
 
-    AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
-    dec->ctx->ch_layout = stereo;
-    dec->ctx->sample_rate = 48000;
+    if (extradata && extradata_len > 0) {
+        if (extradata_len > 4096) {
+            write_err(err_buf, err_len, "Audio extradata exceeds maximum supported size");
+            g_ff.av_packet_free(&dec->pkt);
+            g_ff.av_frame_free(&dec->frame);
+            g_ff.avcodec_free_context(&dec->ctx);
+            free(dec);
+            return NULL;
+        }
+        dec->owned_extradata = (uint8_t *)calloc((size_t)extradata_len + AV_INPUT_BUFFER_PADDING_SIZE, 1);
+        if (!dec->owned_extradata) {
+            write_err(err_buf, err_len, "Out of memory allocating audio extradata");
+            g_ff.av_packet_free(&dec->pkt);
+            g_ff.av_frame_free(&dec->frame);
+            g_ff.avcodec_free_context(&dec->ctx);
+            free(dec);
+            return NULL;
+        }
+        memcpy(dec->owned_extradata, extradata, (size_t)extradata_len);
+        dec->ctx->extradata = dec->owned_extradata;
+        dec->ctx->extradata_size = extradata_len;
+    }
+
+    AVChannelLayout in_layout = (in_channels == 1)
+        ? (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO
+        : (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
+    dec->ctx->ch_layout = in_layout;
+    dec->ctx->sample_rate = in_sample_rate;
     dec->target_sample_rate = target_sample_rate;
     dec->swr_in_fmt = -1;
 
     int ret = g_ff.avcodec_open2(dec->ctx, codec, NULL);
     if (ret < 0) {
         format_av_err(ret, err_buf, err_len);
+        dec->ctx->extradata = NULL;
+        dec->ctx->extradata_size = 0;
+        free(dec->owned_extradata);
         g_ff.av_packet_free(&dec->pkt);
         g_ff.av_frame_free(&dec->frame);
         g_ff.avcodec_free_context(&dec->ctx);
@@ -733,6 +788,11 @@ RmAudioDecoder *rm_audio_decoder_create(int target_sample_rate, char *err_buf, i
     }
 
     return dec;
+}
+
+RmAudioDecoder *rm_audio_decoder_create(int target_sample_rate, char *err_buf, int err_len) {
+    return rm_audio_decoder_create_ext(
+        RM_AUDIO_CODEC_OPUS, 48000, 2, NULL, 0, target_sample_rate, err_buf, err_len);
 }
 
 int rm_audio_decoder_decode(RmAudioDecoder *dec, const uint8_t *data, int len,
@@ -819,7 +879,12 @@ void rm_audio_decoder_destroy(RmAudioDecoder *dec) {
         g_ff.av_frame_free(&dec->frame);
     }
     if (dec->ctx && g_ff.avcodec_free_context) {
+        if (dec->owned_extradata) {
+            dec->ctx->extradata = NULL;
+            dec->ctx->extradata_size = 0;
+        }
         g_ff.avcodec_free_context(&dec->ctx);
     }
+    free(dec->owned_extradata);
     free(dec);
 }

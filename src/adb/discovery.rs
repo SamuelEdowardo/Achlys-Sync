@@ -29,6 +29,26 @@ impl ConnectionType {
     }
 }
 
+impl From<ConnectionType> for crate::state::backend::TransportKind {
+    fn from(kind: ConnectionType) -> Self {
+        match kind {
+            ConnectionType::Usb => Self::Usb,
+            ConnectionType::Wifi => Self::Wifi,
+            ConnectionType::BluetoothPan => Self::BluetoothPan,
+        }
+    }
+}
+
+impl From<crate::state::backend::TransportKind> for ConnectionType {
+    fn from(kind: crate::state::backend::TransportKind) -> Self {
+        match kind {
+            crate::state::backend::TransportKind::Usb => Self::Usb,
+            crate::state::backend::TransportKind::Wifi => Self::Wifi,
+            crate::state::backend::TransportKind::BluetoothPan => Self::BluetoothPan,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreferredTransport {
     AutoFastestFirst,

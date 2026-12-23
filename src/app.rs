@@ -6,25 +6,28 @@ mod viewer;
 
 use self::theme::{apply_theme_visuals, Palette};
 use crate::adb::{
-    read_windows_clipboard_utf8, validate_pairing_code, zeroize_string, AdbClient, ConnectionType,
-    DiscoverySnapshot, HybridProvisionReport, MdnsAdbService,
+    read_windows_clipboard_utf8, validate_pairing_code, zeroize_string, DiscoverySnapshot,
+    HybridProvisionReport, MdnsAdbService,
 };
 use crate::audio::list_output_devices;
 use crate::input::InputController;
+use crate::ios::{scan_usb_ios_devices, IosDeviceSummary};
 use crate::mirror::decoder::verify_ffmpeg_runtime;
 use crate::mirror::gl_renderer::GlYuvVideoView;
-use crate::mirror::server::locate_scrcpy_server;
+use crate::state::backend::{
+    DeviceBackend, SessionPhase, SessionSnapshot, SessionStartRequest, TransportKind,
+};
 use crate::state::metrics::{export_benchmark_snapshot, BenchmarkSnapshot};
-use crate::state::session::{SessionManager, SessionPhase, SessionSnapshot};
 use crate::state::{BitrateMode, ConnectionPreference, MirrorSettings, ThemeMode};
 use eframe::egui;
-use std::future::Future;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
-use tracing::{error, info, warn};
+use tracing::info;
 
 const AUTO_DISCOVERY_INTERVAL: Duration = Duration::from_millis(3000);
+const IOS_DISCOVERY_INTERVAL: Duration = Duration::from_millis(1500);
+const IOS_AUTO_RECONNECT_MAX_ATTEMPTS: u32 = 5;
 const BRAND_LOGO_RGBA_64: &[u8] = include_bytes!("../assets/achlys-sync-64.rgba");
 
 extern "C" {
@@ -46,6 +49,7 @@ enum StageMode {
 
 enum BgEvent {
     Discovery(Box<Result<DiscoverySnapshot, String>>),
+    IosDiscovery(Vec<IosDeviceSummary>),
     LinksProvisioned(Result<HybridProvisionReport, String>),
     WifiPaired(Result<String, String>),
     WifiConnected(Result<String, String>),
@@ -54,11 +58,11 @@ enum BgEvent {
 
 pub struct AchlysSyncApp {
     runtime: Handle,
-    adb: Option<AdbClient>,
     startup_warnings: Vec<String>,
     settings: MirrorSettings,
     draft_bitrate_mbps: u32,
-    session: SessionManager,
+    session: DeviceBackend,
+    standby_android: Option<DeviceBackend>,
     active_view: ActiveView,
     brand_logo: Option<egui::TextureHandle>,
 
@@ -66,6 +70,14 @@ pub struct AchlysSyncApp {
     bg_rx: std_mpsc::Receiver<BgEvent>,
 
     discovery: DiscoverySnapshot,
+    ios_devices: Vec<IosDeviceSummary>,
+    selected_ios_udid: Option<String>,
+    ios_scanning: bool,
+    last_ios_scan_at: Instant,
+    ios_auto_reconnect: bool,
+    ios_manual_stop: bool,
+    ios_reconnect_attempts: u32,
+    ios_reconnect_after: Option<Instant>,
     selected_hw_serial: Option<String>,
     scanning_devices: bool,
     manual_scanning: bool,
@@ -110,35 +122,11 @@ impl AchlysSyncApp {
             BitrateMode::ManualMbps(m) => m,
         };
 
-        let mut startup_warnings = Vec::new();
-        let adb = match AdbClient::locate() {
-            Ok(client) => {
-                let c = client.clone();
-                runtime.spawn(async move {
-                    if let Err(err) = c.start_server().await {
-                        warn!("Initial ADB server start warning: {}", err);
-                    }
-                });
-                Some(client)
-            }
-            Err(err) => {
-                error!("ADB missing: {}", err);
-                startup_warnings.push(err.to_string());
-                None
-            }
-        };
-
-        if let Err(err) = locate_scrcpy_server() {
-            startup_warnings.push(err.to_string());
-        }
+        let (session, mut startup_warnings) =
+            DeviceBackend::new_android(runtime.clone(), &settings);
         if let Err(err) = verify_ffmpeg_runtime() {
             startup_warnings.push(err.to_string());
         }
-
-        let session_adb = adb
-            .clone()
-            .unwrap_or_else(|| AdbClient::with_path("adb".into()));
-        let session = SessionManager::new(runtime.clone(), session_adb, &settings);
         let counters = session.counters();
 
         let logo_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], BRAND_LOGO_RGBA_64);
@@ -152,16 +140,24 @@ impl AchlysSyncApp {
 
         let mut app = Self {
             runtime,
-            adb,
             startup_warnings,
             settings,
             draft_bitrate_mbps,
             session,
+            standby_android: None,
             active_view: ActiveView::Dashboard,
             brand_logo,
             bg_tx,
             bg_rx,
             discovery: DiscoverySnapshot::default(),
+            ios_devices: Vec::new(),
+            selected_ios_udid: None,
+            ios_scanning: false,
+            last_ios_scan_at: Instant::now() - AUTO_DISCOVERY_INTERVAL,
+            ios_auto_reconnect: true,
+            ios_manual_stop: false,
+            ios_reconnect_attempts: 0,
+            ios_reconnect_after: None,
             selected_hw_serial: None,
             scanning_devices: false,
             manual_scanning: false,
@@ -197,7 +193,64 @@ impl AchlysSyncApp {
         app.apply_theme(&cc.egui_ctx);
         app.apply_always_on_top(&cc.egui_ctx);
         app.spawn_device_scan(cc.egui_ctx.clone(), true, true, false);
+        app.spawn_ios_scan(cc.egui_ctx.clone());
         app
+    }
+
+    pub(super) fn active_ios_device(&self) -> Option<&IosDeviceSummary> {
+        let udid = self.selected_ios_udid.as_deref()?;
+        self.ios_devices.iter().find(|d| d.udid == udid)
+    }
+
+    pub(super) fn can_start_active_device(&self) -> bool {
+        if self.session.is_ios() {
+            self.active_ios_device().is_some()
+        } else {
+            self.discovery.active_device.is_some() && self.startup_warnings.is_empty()
+        }
+    }
+
+    pub(super) fn select_ios_device(&mut self, udid: String) {
+        if !self.session.is_ios() {
+            self.stop_mirroring();
+            let counters = self.session.counters();
+            let slot = self.session.latest_frame_slot();
+            let ios = DeviceBackend::new_ios(self.runtime.clone(), counters, slot);
+            let prev = std::mem::replace(&mut self.session, ios);
+            self.standby_android = Some(prev);
+        }
+        self.selected_ios_udid = Some(udid);
+        self.ios_manual_stop = false;
+        self.ios_reconnect_attempts = 0;
+        self.ios_reconnect_after = None;
+        self.session.clear_error_to_idle();
+    }
+
+    pub(super) fn switch_back_to_android(&mut self) {
+        if self.session.is_ios() {
+            self.stop_mirroring();
+            if let Some(android) = self.standby_android.take() {
+                self.session = android;
+            }
+        }
+        self.selected_ios_udid = None;
+        self.ios_manual_stop = true;
+        self.ios_reconnect_attempts = 0;
+        self.ios_reconnect_after = None;
+    }
+
+    fn spawn_ios_scan(&mut self, ctx: egui::Context) {
+        if self.ios_scanning {
+            return;
+        }
+        self.ios_scanning = true;
+        self.last_ios_scan_at = Instant::now();
+        let tx = self.bg_tx.clone();
+        self.runtime.spawn(async move {
+            let devs = scan_usb_ios_devices().await;
+            let _ = tx.send(BgEvent::IosDiscovery(devs));
+            ctx.request_repaint();
+        });
     }
 
     fn persist_settings(&mut self) {
@@ -452,7 +505,8 @@ impl AchlysSyncApp {
             }
             return;
         }
-        self.spawn_device_scan(ctx, include_mdns_and_bt, measure_rtt, true);
+        self.spawn_device_scan(ctx.clone(), include_mdns_and_bt, measure_rtt, true);
+        self.spawn_ios_scan(ctx);
     }
 
     fn trigger_background_auto_scan(&mut self, ctx: egui::Context) {
@@ -469,12 +523,9 @@ impl AchlysSyncApp {
         measure_rtt: bool,
         manual: bool,
     ) {
-        if self.scanning_devices {
+        if self.scanning_devices || !self.session.has_discovery_client() {
             return;
         }
-        let Some(adb) = self.adb.clone() else {
-            return;
-        };
         self.scanning_devices = true;
         self.manual_scanning = manual;
         self.last_refresh_at = Instant::now();
@@ -483,65 +534,51 @@ impl AchlysSyncApp {
         let preferred_hw = self.selected_hw_serial.clone();
         let tx = self.bg_tx.clone();
 
-        self.runtime.spawn(async move {
-            let res = adb
-                .refresh_snapshot(
-                    pref,
-                    priority,
-                    preferred_hw.as_deref(),
-                    include_mdns_and_bt,
-                    measure_rtt,
-                )
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BgEvent::Discovery(Box::new(res)));
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_adb_link_task<F, Fut>(&mut self, ctx: egui::Context, busy_msg: String, op: F) -> bool
-    where
-        F: FnOnce(AdbClient) -> Fut + Send + 'static,
-        Fut: Future<Output = BgEvent> + Send + 'static,
-    {
-        let Some(adb) = self.adb.clone() else {
-            self.wifi_feedback = Some((false, "ADB binary is missing".into()));
-            return false;
-        };
-        self.wifi_busy = Some(busy_msg);
-        self.wifi_feedback = None;
-        let tx = self.bg_tx.clone();
-
-        self.runtime.spawn(async move {
-            let ev = op(adb).await;
-            let _ = tx.send(ev);
-            ctx.request_repaint();
-        });
-        true
-    }
-
-    fn trigger_enable_all_links_from_usb(&mut self, usb_serial: String, ctx: egui::Context) {
-        self.spawn_adb_link_task(
-            ctx,
-            "Configuring Wi-Fi + scanning Bluetooth PAN links via USB...".into(),
-            move |adb| async move {
-                BgEvent::LinksProvisioned(
-                    adb.enable_all_links_from_usb(&usb_serial)
-                        .await
-                        .map_err(|e| e.to_string()),
-                )
+        self.session.spawn_discovery_scan(
+            pref,
+            priority,
+            preferred_hw,
+            include_mdns_and_bt,
+            measure_rtt,
+            move |res| {
+                let _ = tx.send(BgEvent::Discovery(Box::new(res)));
+                ctx.request_repaint();
             },
         );
     }
 
+    fn ensure_discovery_ready(&mut self, busy_msg: String) -> bool {
+        if !self.session.has_discovery_client() {
+            self.wifi_feedback = Some((false, "ADB binary is missing".into()));
+            return false;
+        }
+        self.wifi_busy = Some(busy_msg);
+        self.wifi_feedback = None;
+        true
+    }
+
+    fn trigger_enable_all_links_from_usb(&mut self, usb_serial: String, ctx: egui::Context) {
+        if !self.ensure_discovery_ready(
+            "Configuring Wi-Fi + scanning Bluetooth PAN links via USB...".into(),
+        ) {
+            return;
+        }
+        let tx = self.bg_tx.clone();
+        self.session.spawn_enable_all_links(usb_serial, move |res| {
+            let _ = tx.send(BgEvent::LinksProvisioned(res));
+            ctx.request_repaint();
+        });
+    }
+
     fn trigger_connect_mdns(&mut self, service: MdnsAdbService, ctx: egui::Context) {
         let label = format!("Connecting to {} wirelessly...", service.friendly_name());
-        self.spawn_adb_link_task(ctx, label, move |adb| async move {
-            BgEvent::WifiConnected(
-                adb.connect_mdns_service(&service)
-                    .await
-                    .map_err(|e| e.to_string()),
-            )
+        if !self.ensure_discovery_ready(label) {
+            return;
+        }
+        let tx = self.bg_tx.clone();
+        self.session.spawn_connect_mdns(service, move |res| {
+            let _ = tx.send(BgEvent::WifiConnected(res));
+            ctx.request_repaint();
         });
     }
 
@@ -557,21 +594,26 @@ impl AchlysSyncApp {
         // Overwrite and clear sensitive pairing code from memory immediately.
         zeroize_string(&mut self.pair_code);
         let label = format!("Pairing wirelessly with {}...", service.friendly_name());
-        self.spawn_adb_link_task(ctx, label, move |adb| async move {
-            let res = adb.pair_mdns_service(&service, &code).await;
+        if !self.ensure_discovery_ready(label) {
             zeroize_string(&mut code);
-            BgEvent::WifiPaired(res.map_err(|e| e.to_string()))
+            return;
+        }
+        let tx = self.bg_tx.clone();
+        self.session.spawn_pair_mdns(service, code, move |res| {
+            let _ = tx.send(BgEvent::WifiPaired(res));
+            ctx.request_repaint();
         });
     }
 
     fn trigger_reconnect_remembered_wifi(&mut self, host: String, port: u16, ctx: egui::Context) {
-        self.spawn_adb_link_task(
-            ctx,
-            "Reconnecting wireless device...".into(),
-            move |adb| async move {
-                BgEvent::WifiConnected(adb.connect(&host, port).await.map_err(|e| e.to_string()))
-            },
-        );
+        if !self.ensure_discovery_ready("Reconnecting wireless device...".into()) {
+            return;
+        }
+        let tx = self.bg_tx.clone();
+        self.session.spawn_connect_wifi(host, port, move |res| {
+            let _ = tx.send(BgEvent::WifiConnected(res));
+            ctx.request_repaint();
+        });
     }
 
     fn trigger_wifi_disconnect(&mut self, serial: String, ctx: egui::Context) {
@@ -579,16 +621,40 @@ impl AchlysSyncApp {
             self.session.stop_session_sync();
             self.sync_input_controller();
         }
-        self.spawn_adb_link_task(
-            ctx,
-            "Disconnecting wireless link...".into(),
-            move |adb| async move {
-                BgEvent::WifiDisconnected(adb.disconnect(&serial).await.map_err(|e| e.to_string()))
-            },
-        );
+        if !self.ensure_discovery_ready("Disconnecting wireless link...".into()) {
+            return;
+        }
+        let tx = self.bg_tx.clone();
+        self.session.spawn_disconnect_link(serial, move |res| {
+            let _ = tx.send(BgEvent::WifiDisconnected(res));
+            ctx.request_repaint();
+        });
     }
 
     fn start_mirroring_active_device(&mut self, ctx: &egui::Context) {
+        if self.session.is_ios() {
+            let Some(dev) = self.active_ios_device().cloned() else {
+                return;
+            };
+            self.ios_manual_stop = false;
+            self.ios_reconnect_after = None;
+            self.last_frame_seq = 0;
+            self.yuv_video_view.clear();
+            self.phone_screen_off = false;
+            self.session.start_session(
+                SessionStartRequest {
+                    device_id: dev.udid,
+                    device_name: dev.name,
+                    fallback_device_id: None,
+                    audio_offload_device_id: None,
+                },
+                self.settings.clone(),
+                ctx.clone(),
+            );
+            self.input_controller = None;
+            self.active_view = ActiveView::Dashboard;
+            return;
+        }
         let Some(device) = self.discovery.active_device.clone() else {
             return;
         };
@@ -602,7 +668,7 @@ impl AchlysSyncApp {
         let offload_serial = if self.settings.multi_link_offload
             && self.settings.connection_preference == ConnectionPreference::Any
             && self.settings.audio_enabled
-            && device.connection_type == ConnectionType::Usb
+            && TransportKind::from(device.connection_type) == TransportKind::Usb
         {
             device.wifi_serial.clone()
         } else {
@@ -610,10 +676,12 @@ impl AchlysSyncApp {
         };
 
         self.session.start_session(
-            device.serial.clone(),
-            device.name.clone(),
-            device.alternate_serial().map(str::to_string),
-            offload_serial,
+            SessionStartRequest {
+                device_id: device.serial.clone(),
+                device_name: device.name.clone(),
+                fallback_device_id: device.alternate_serial().map(str::to_string),
+                audio_offload_device_id: offload_serial,
+            },
             self.settings.clone(),
             ctx.clone(),
         );
@@ -621,7 +689,28 @@ impl AchlysSyncApp {
         self.active_view = ActiveView::Dashboard;
     }
 
+    pub(super) fn reconnect_active_device(&mut self, ctx: &egui::Context) {
+        if self.session.is_ios() {
+            // Mirror Stop + Start strictly in one click so old achlys-ios thread/decoder are fully joined.
+            self.ios_reconnect_attempts = 0;
+            self.ios_manual_stop = false;
+            self.ios_reconnect_after = None;
+            self.stop_mirroring_inner();
+            self.start_mirroring_active_device(ctx);
+        } else {
+            self.session.clear_error_to_idle();
+            self.start_mirroring_active_device(ctx);
+        }
+    }
+
     fn stop_mirroring(&mut self) {
+        self.ios_manual_stop = true;
+        self.ios_reconnect_attempts = 0;
+        self.ios_reconnect_after = None;
+        self.stop_mirroring_inner();
+    }
+
+    fn stop_mirroring_inner(&mut self) {
         self.session.stop_session_sync();
         zeroize_string(&mut self.pair_code);
         self.input_controller = None;
@@ -668,7 +757,7 @@ impl AchlysSyncApp {
     }
 
     fn sync_input_controller(&mut self) {
-        if let Some(tx) = self.session.control_sender() {
+        if let Some(tx) = self.session.input_sender() {
             let mut ctrl = InputController::new(tx);
             ctrl.set_touch_simulation(self.touch_simulation);
             ctrl.set_input_locked(self.input_locked);
@@ -682,7 +771,9 @@ impl AchlysSyncApp {
         if !self.session.is_busy() {
             return;
         }
-        let current_serial = self.session.snapshot().metrics.serial;
+        let cur_snap = self.session.snapshot();
+        let current_serial = cur_snap.metrics.serial;
+        let cur_type = cur_snap.metrics.transport_type;
         let matching_group = snapshot
             .logical_devices
             .iter()
@@ -696,15 +787,10 @@ impl AchlysSyncApp {
                 })
             });
 
-        let alt = matching_group.and_then(|g| {
-            let cur_type = ConnectionType::from_serial(&current_serial);
-            match cur_type {
-                ConnectionType::Usb => g.wifi_serial.clone().or_else(|| g.bt_pan_serial.clone()),
-                ConnectionType::Wifi => g.usb_serial.clone().or_else(|| g.bt_pan_serial.clone()),
-                ConnectionType::BluetoothPan => {
-                    g.usb_serial.clone().or_else(|| g.wifi_serial.clone())
-                }
-            }
+        let alt = matching_group.and_then(|g| match cur_type {
+            TransportKind::Usb => g.wifi_serial.clone().or_else(|| g.bt_pan_serial.clone()),
+            TransportKind::Wifi => g.usb_serial.clone().or_else(|| g.bt_pan_serial.clone()),
+            TransportKind::BluetoothPan => g.usb_serial.clone().or_else(|| g.wifi_serial.clone()),
         });
         let offload = matching_group.and_then(|g| {
             if g.usb_serial.is_some() {
@@ -713,8 +799,8 @@ impl AchlysSyncApp {
                 None
             }
         });
-        self.session.update_fallback_serial(alt);
-        self.session.update_offload_serial(offload);
+        self.session.update_fallback_target(alt);
+        self.session.update_offload_target(offload);
     }
 
     fn poll_background_events(&mut self, ctx: &egui::Context) {
@@ -759,6 +845,17 @@ impl AchlysSyncApp {
                         self.trigger_device_refresh(ctx.clone(), true, true);
                     }
                 }
+                BgEvent::IosDiscovery(devs) => {
+                    self.ios_scanning = false;
+                    self.ios_devices = devs;
+                    // Keep selected_ios_udid remembered across unplug so replugging re-enables Reconnect.
+                    if self.session.is_ios()
+                        && self.selected_ios_udid.is_none()
+                        && self.ios_devices.len() == 1
+                    {
+                        self.selected_ios_udid = Some(self.ios_devices[0].udid.clone());
+                    }
+                }
                 BgEvent::LinksProvisioned(res) => {
                     self.wifi_busy = None;
                     match res {
@@ -770,7 +867,7 @@ impl AchlysSyncApp {
                             }
                             if self.session.is_busy() {
                                 self.session
-                                    .update_offload_serial(report.wifi_target.clone());
+                                    .update_offload_target(report.wifi_target.clone());
                             }
                             let msg = report.summary_message();
                             info!("Link provisioning result: {}", msg);
@@ -854,6 +951,8 @@ impl eframe::App for AchlysSyncApp {
 
         let is_streaming = matches!(session_snap.phase, SessionPhase::Active);
         if is_streaming {
+            self.ios_reconnect_attempts = 0;
+            self.ios_reconnect_after = None;
             // Never pause frame pulls when unfocused/minimized so OBS Window Capture & audio stay live.
             self.pull_latest_video_frame();
             if self.input_controller.is_none() {
@@ -884,6 +983,30 @@ impl eframe::App for AchlysSyncApp {
 
         if entered_error {
             self.spawn_device_scan(ctx.clone(), true, false, false);
+            self.spawn_ios_scan(ctx.clone());
+            // Clear stale frame immediately so viewer never appears frozen on an old image.
+            if self.session.is_ios() {
+                self.last_frame_seq = 0;
+                self.yuv_video_view.clear();
+                let is_recoverable_ios = match &session_snap.phase {
+                    SessionPhase::Error(msg) => {
+                        !msg.starts_with("developer mode:")
+                            && !msg.starts_with("DDI:")
+                            && !msg.contains("screen is locked")
+                            && !msg.contains("denied on iPhone")
+                    }
+                    _ => false,
+                };
+                if is_recoverable_ios
+                    && self.ios_auto_reconnect
+                    && !self.ios_manual_stop
+                    && self.ios_reconnect_attempts < IOS_AUTO_RECONNECT_MAX_ATTEMPTS
+                {
+                    let delay_secs = (2 + self.ios_reconnect_attempts as u64).min(6);
+                    self.ios_reconnect_after =
+                        Some(Instant::now() + Duration::from_secs(delay_secs));
+                }
+            }
         } else {
             // Stop periodic background scanning once a device is connected or while streaming.
             let waiting_for_device =
@@ -894,6 +1017,36 @@ impl eframe::App for AchlysSyncApp {
             {
                 self.trigger_background_auto_scan(ctx.clone());
             }
+        }
+        // Bounded auto-reconnect when the same iPhone reappears after an unexpected unplug/drop.
+        if self.session.is_ios()
+            && self.ios_auto_reconnect
+            && !self.ios_manual_stop
+            && matches!(session_snap.phase, SessionPhase::Error(_))
+            && self.active_ios_device().is_some()
+            && self.ios_reconnect_attempts < IOS_AUTO_RECONNECT_MAX_ATTEMPTS
+        {
+            if let Some(when) = self.ios_reconnect_after {
+                if Instant::now() >= when {
+                    self.ios_reconnect_attempts += 1;
+                    let delay_secs = (2 + self.ios_reconnect_attempts as u64).min(6);
+                    self.ios_reconnect_after =
+                        Some(Instant::now() + Duration::from_secs(delay_secs));
+                    info!(
+                        "Auto-reconnecting iPhone (attempt {}/{})",
+                        self.ios_reconnect_attempts, IOS_AUTO_RECONNECT_MAX_ATTEMPTS
+                    );
+                    self.stop_mirroring_inner();
+                    self.start_mirroring_active_device(ctx);
+                }
+            }
+        }
+        // Keep lightweight USB usbmuxd polling active for iOS so unplug/replug updates status in ~1.5s.
+        if (!self.session.is_busy() || self.session.is_ios())
+            && !self.ios_scanning
+            && self.last_ios_scan_at.elapsed() >= IOS_DISCOVERY_INTERVAL
+        {
+            self.spawn_ios_scan(ctx.clone());
         }
 
         let repaint_delay = if self.pending_send_to_back_ticks > 0 {
@@ -986,11 +1139,11 @@ impl eframe::App for AchlysSyncApp {
         zeroize_string(&mut self.pair_code);
         self.stop_mirroring();
         self.yuv_video_view.destroy_gl(gl);
-        if self.settings.stop_adb_on_exit {
-            if let Some(ref adb) = self.adb {
-                adb.kill_server_blocking();
-            }
+        if let Some(ref android) = self.standby_android {
+            android.shutdown_on_exit(self.settings.stop_adb_on_exit);
         }
+        self.session
+            .shutdown_on_exit(self.settings.stop_adb_on_exit);
     }
 }
 

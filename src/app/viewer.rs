@@ -2,7 +2,7 @@ use super::theme::{action_cursor, panel_card_frame, primary_button, Palette};
 use super::{AchlysSyncApp, StageMode};
 use crate::adb::read_windows_clipboard_utf8;
 use crate::input::{compute_content_rect, NavAction};
-use crate::state::session::{SessionPhase, SessionSnapshot};
+use crate::state::backend::{SessionPhase, SessionSnapshot};
 use eframe::egui;
 use std::time::Duration;
 
@@ -292,35 +292,54 @@ impl AchlysSyncApp {
     ) {
         ui.centered_and_justified(|ui| {
             panel_card_frame(pal, pal.status_err, 1.0, 20).show(ui, |ui| {
-                ui.set_max_width(440.0);
+                ui.set_max_width(540.0);
+                let heading = if self.session.is_ios() {
+                    "iPhone mirroring disconnected"
+                } else {
+                    "Mirroring session stopped with an error"
+                };
                 ui.colored_label(
                     pal.status_err,
-                    egui::RichText::new("Mirroring session stopped with an error")
-                        .size(16.0)
-                        .strong(),
+                    egui::RichText::new(heading).size(16.0).strong(),
                 );
                 ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(err_msg)
-                        .size(13.0)
-                        .color(pal.text_primary),
-                );
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(err_msg)
+                                    .size(12.5)
+                                    .color(pal.text_primary),
+                            )
+                            .wrap(),
+                        );
+                    });
+                if self.session.is_ios() && self.active_ios_device().is_none() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Waiting for iPhone USB cable to be reconnected...")
+                            .size(12.0)
+                            .color(pal.text_secondary),
+                    );
+                }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if self.discovery.active_device.is_some()
+                    if self.can_start_active_device()
                         && ui
                             .add(primary_button("Reconnect", pal))
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                     {
-                        self.session.clear_error_to_idle();
-                        self.start_mirroring_active_device(ctx);
+                        self.reconnect_active_device(ctx);
                     }
                     if ui
                         .button("Dismiss")
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
+                        self.ios_manual_stop = true;
+                        self.ios_reconnect_after = None;
                         self.session.clear_error_to_idle();
                     }
                 });
@@ -332,7 +351,37 @@ impl AchlysSyncApp {
         ui.centered_and_justified(|ui| {
             panel_card_frame(pal, pal.border, 1.0, 22).show(ui, |ui| {
                 ui.set_max_width(440.0);
-                if let Some(ref dev) = self.discovery.active_device {
+                if self.session.is_ios() {
+                    if let Some(dev) = self.active_ios_device().cloned() {
+                        ui.label(
+                            egui::RichText::new(format!("Ready to sync {}", dev.name))
+                                .size(17.0)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} (USB) | iOS {} ({}) | H.265 DisplayService",
+                                dev.product_type, dev.ios_version, dev.build_version
+                            ))
+                            .size(13.0)
+                            .color(pal.text_secondary),
+                        );
+                        ui.add_space(14.0);
+                        let resp = action_cursor(ui.add(primary_button("Start Mirroring", pal)), true);
+                        if resp.clicked() {
+                            self.start_mirroring_active_device(ctx);
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Select a connected iPhone to start")
+                                .size(16.0)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                    }
+                } else if let Some(ref dev) = self.discovery.active_device {
                     ui.label(
                         egui::RichText::new(format!("Ready to sync {}", dev.name))
                             .size(17.0)
@@ -387,29 +436,37 @@ impl AchlysSyncApp {
         pal: &Palette,
         session_snap: &SessionSnapshot,
     ) {
+        let vw = session_snap.metrics.video_width;
+        let vh = session_snap.metrics.video_height;
+        let has_ctrl = self.input_controller.is_some();
+
         ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+
+            // Row 1: Device navigation, input/panel toggles, tools, and stage modes.
+            // Kept flat inside horizontal_wrapped so every control wraps cleanly down to narrow widths.
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
+
+                // Navigation group.
                 for (label, nav) in [
                     ("Back", NavAction::Back),
                     ("Home", NavAction::Home),
                     ("Recent", NavAction::RecentApps),
                     ("Rotate", NavAction::Rotate),
                 ] {
-                    if ui
-                        .button(label)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
+                    if action_cursor(ui.button(label), has_ctrl).clicked() {
                         if let Some(ref ctrl) = self.input_controller {
                             ctrl.trigger_nav(nav);
                         }
                     }
                 }
 
-                ui.separator();
-
+                // Input & device panel group.
                 if ui
                     .checkbox(&mut self.touch_simulation, "Touch drag")
+                    .on_hover_text("Simulate finger touch drag instead of mouse cursor")
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .changed()
                 {
@@ -418,10 +475,13 @@ impl AchlysSyncApp {
                     }
                 }
 
-                if ui
-                    .selectable_label(self.input_locked, "Lock Input")
+                let lock_style = if self.input_locked {
+                    ToggleStyle::Warn
+                } else {
+                    ToggleStyle::Inactive
+                };
+                if toggle_button(ui, lock_style, "Lock", pal, true)
                     .on_hover_text("View-only mode so clicks never hit Android (Ctrl+Shift+L)")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
                     self.input_locked = !self.input_locked;
@@ -430,10 +490,15 @@ impl AchlysSyncApp {
                     }
                 }
 
-                if ui
-                    .selectable_label(self.privacy_shield, "Privacy")
-                    .on_hover_text("Hide viewer screen instantly during OTP/password entry (Ctrl+Shift+B)")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                let privacy_style = if self.privacy_shield {
+                    ToggleStyle::Warn
+                } else {
+                    ToggleStyle::Inactive
+                };
+                if toggle_button(ui, privacy_style, "Privacy", pal, true)
+                    .on_hover_text(
+                        "Hide viewer screen instantly during OTP/password entry (Ctrl+Shift+B)",
+                    )
                     .clicked()
                 {
                     self.privacy_shield = !self.privacy_shield;
@@ -444,25 +509,27 @@ impl AchlysSyncApp {
                 } else {
                     "Phone: On"
                 };
-                if ui
-                    .selectable_label(self.phone_screen_off, screen_btn_label)
+                let screen_style = if self.phone_screen_off {
+                    ToggleStyle::Warn
+                } else {
+                    ToggleStyle::Inactive
+                };
+                if toggle_button(ui, screen_style, screen_btn_label, pal, has_ctrl)
                     .on_hover_text(
-                        "Turn off physical Android panel to save battery & reduce heat while streaming",
+                        "Toggle physical Android panel (Off saves battery & heat; On restores display power and runs a wake pulse)",
                     )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
                     let next_power_on = self.phone_screen_off;
                     if let Some(ref ctrl) = self.input_controller {
                         ctrl.trigger_display_power(next_power_on);
+                        self.phone_screen_off = !self.phone_screen_off;
                     }
-                    self.phone_screen_off = !self.phone_screen_off;
                 }
 
-                if ui
-                    .button("Reset Video")
+                // Quick tools group.
+                if action_cursor(ui.button("Reset"), has_ctrl)
                     .on_hover_text("Request an immediate fresh IDR keyframe if video glitches")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
                     if let Some(ref ctrl) = self.input_controller {
@@ -470,10 +537,10 @@ impl AchlysSyncApp {
                     }
                 }
 
-                if ui
-                    .button("Paste Clip")
-                    .on_hover_text("Paste current Windows clipboard text into Android (Ctrl+Shift+V)")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                if action_cursor(ui.button("Paste"), has_ctrl)
+                    .on_hover_text(
+                        "Paste current Windows clipboard text into Android (Ctrl+Shift+V)",
+                    )
                     .clicked()
                 {
                     if let Some(text) = read_windows_clipboard_utf8() {
@@ -483,13 +550,11 @@ impl AchlysSyncApp {
                     }
                 }
 
-                let vw = session_snap.metrics.video_width;
-                let vh = session_snap.metrics.video_height;
-
+                // Stage / window mode group.
                 if ui
-                    .button("Stream Mode (F10)")
+                    .button("Stream")
                     .on_hover_text(
-                        "Clean windowed mirror without sidebar/controls for OBS (Exit: F10, Esc, Ctrl+Shift+S)",
+                        "Clean windowed mirror without sidebar/controls for OBS (F10, Esc, Ctrl+Shift+S)",
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
@@ -498,9 +563,9 @@ impl AchlysSyncApp {
                 }
 
                 if ui
-                    .button("To Back (Ctrl+Shift+H)")
+                    .button("To Back")
                     .on_hover_text(
-                        "OBS Background Mode: place clean mirror window behind other apps (not taskbar-minimized) so OBS Window Capture stays 100% live; click taskbar icon to bring back",
+                        "OBS Background Mode: place clean mirror window behind other apps so OBS Window Capture stays live (Ctrl+Shift+H)",
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
@@ -509,9 +574,9 @@ impl AchlysSyncApp {
                 }
 
                 if ui
-                    .button("Fullscreen (F11)")
+                    .button("Fullscreen")
                     .on_hover_text(
-                        "Borderless fullscreen mirror without title bar or close buttons (Exit: F11, Esc, Ctrl+Shift+F, or hover top-right)",
+                        "Borderless fullscreen mirror without title bar (F11, Esc, Ctrl+Shift+F, or hover top-right)",
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
@@ -522,103 +587,140 @@ impl AchlysSyncApp {
                 if vw > 0
                     && vh > 0
                     && ui
-                        .button("Fit Window")
+                        .button("Fit")
                         .on_hover_text("Resize window cleanly to phone aspect ratio")
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                 {
                     self.fit_window_to_aspect(ctx, vw, vh);
                 }
+            });
 
-                if let Some((btn_label, target_serial, next_prio)) =
-                    self.discovery.active_device.as_ref().and_then(|dev| {
-                        dev.has_dual_transport()
-                            .then(|| dev.next_alternate_transport(session_snap.metrics.transport_type))
-                            .flatten()
-                            .map(|(lbl, s, prio)| (lbl, s.to_string(), prio))
-                    })
-                {
-                    ui.separator();
-                    if ui
-                        .button(btn_label)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        self.settings.transport_priority = next_prio;
-                        self.persist_settings();
-                        self.session.switch_transport(target_serial);
-                    }
-                }
+            // Row 2: Audio controls, optional transport switch, and Perf drawer toggle.
+            let alternate_transport = self.discovery.active_device.as_ref().and_then(|dev| {
+                dev.has_dual_transport()
+                    .then(|| dev.next_alternate_transport(session_snap.metrics.transport_type.into()))
+                    .flatten()
+                    .map(|(lbl, s, prio)| (lbl, s.to_string(), prio))
+            });
 
-                ui.separator();
-
-                let audio_toggle_label = if self.settings.audio_enabled {
+            let audio_and_link = |app: &mut Self, ui: &mut egui::Ui| {
+                let audio_toggle_label = if app.settings.audio_enabled {
                     "Audio: On"
                 } else {
                     "Audio: Off"
                 };
-                if ui
-                    .selectable_label(self.settings.audio_enabled, audio_toggle_label)
+                let audio_style = if app.settings.audio_enabled {
+                    ToggleStyle::Accent
+                } else {
+                    ToggleStyle::Inactive
+                };
+                if toggle_button(ui, audio_style, audio_toggle_label, pal, true)
                     .on_hover_text("Toggle live Android audio forwarding (Android 11+)")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    self.settings.audio_enabled = !self.settings.audio_enabled;
-                    if self.settings.audio_enabled {
-                        self.settings.audio_muted = false;
+                    app.settings.audio_enabled = !app.settings.audio_enabled;
+                    if app.settings.audio_enabled {
+                        app.settings.audio_muted = false;
                     }
-                    self.persist_settings();
-                    self.session.reload_settings(self.settings.clone());
+                    app.persist_settings();
+                    app.session.reload_settings(app.settings.clone());
                 }
 
-                if self.settings.audio_enabled {
-                    let mute_label = if self.settings.audio_muted {
+                if app.settings.audio_enabled {
+                    let mute_label = if app.settings.audio_muted {
                         "Unmute"
                     } else {
                         "Mute"
                     };
-                    if ui
-                        .button(mute_label)
+                    let mute_style = if app.settings.audio_muted {
+                        ToggleStyle::Warn
+                    } else {
+                        ToggleStyle::Inactive
+                    };
+                    if toggle_button(ui, mute_style, mute_label, pal, true)
                         .on_hover_text("Mute/unmute stream audio (Ctrl+M)")
+                        .clicked()
+                    {
+                        app.settings.audio_muted = !app.settings.audio_muted;
+                        app.session.set_audio_muted(app.settings.audio_muted);
+                        app.persist_settings();
+                    }
+
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = 76.0;
+                        let vol_resp = ui.add(
+                            egui::Slider::new(&mut app.settings.audio_volume, 0.0..=1.0)
+                                .text("Vol")
+                                .custom_formatter(|v, _| format!("{}%", (v * 100.0).round() as i32))
+                                .custom_parser(|s| {
+                                    s.trim()
+                                        .trim_end_matches('%')
+                                        .parse::<f64>()
+                                        .ok()
+                                        .map(|n| (n / 100.0).clamp(0.0, 1.0))
+                                }),
+                        );
+                        if vol_resp.changed() {
+                            app.session.set_audio_volume(app.settings.audio_volume);
+                        }
+                        if vol_resp.drag_stopped() {
+                            app.persist_settings();
+                        }
+                    });
+                }
+
+                if let Some((btn_label, ref target_serial, next_prio)) = alternate_transport {
+                    if ui
+                        .button(btn_label)
+                        .on_hover_text("Switch active mirroring transport link")
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        self.settings.audio_muted = !self.settings.audio_muted;
-                        self.session.set_audio_muted(self.settings.audio_muted);
-                        self.persist_settings();
-                    }
-
-                    let vol_resp = ui.add(
-                        egui::Slider::new(&mut self.settings.audio_volume, 0.0..=1.0)
-                            .text("Vol")
-                            .show_value(true),
-                    );
-                    if vol_resp.changed() {
-                        self.session.set_audio_volume(self.settings.audio_volume);
-                    }
-                    if vol_resp.drag_stopped() {
-                        self.persist_settings();
+                        app.settings.transport_priority = next_prio;
+                        app.persist_settings();
+                        app.session.switch_transport(target_serial.clone());
                     }
                 }
-                ui.separator();
+            };
 
-                if ui
-                    .selectable_label(self.show_perf_metrics, "Perf")
-                    .on_hover_text("Toggle live pipeline performance and resource metrics")
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.show_perf_metrics = !self.show_perf_metrics;
-                }
-            });
+            let perf_style = if self.show_perf_metrics {
+                ToggleStyle::Accent
+            } else {
+                ToggleStyle::Inactive
+            };
 
-            ui.add_space(4.0);
+            if ui.available_width() >= 640.0 {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    audio_and_link(self, ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if toggle_button(ui, perf_style, "Perf", pal, true)
+                            .on_hover_text("Toggle live pipeline performance and resource metrics")
+                            .clicked()
+                        {
+                            self.show_perf_metrics = !self.show_perf_metrics;
+                        }
+                    });
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    audio_and_link(self, ui);
+                    if toggle_button(ui, perf_style, "Perf", pal, true)
+                        .on_hover_text("Toggle live pipeline performance and resource metrics")
+                        .clicked()
+                    {
+                        self.show_perf_metrics = !self.show_perf_metrics;
+                    }
+                });
+            }
+
             ui.separator();
-            ui.add_space(2.0);
             render_telemetry_footer(ui, pal, self.settings.audio_enabled, session_snap);
 
             if self.show_perf_metrics {
-                ui.add_space(4.0);
                 self.render_perf_metrics_strip(ui, pal, session_snap);
             }
         });
@@ -634,7 +736,7 @@ impl AchlysSyncApp {
         let rates = &session_snap.metrics.rates;
 
         panel_card_frame(pal, pal.border, 1.0, 8).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_max_width(ui.available_width());
             let video_line = format!(
                 "Video: Rx {:.1} | Dec {:.1} | Ren {:.1} fps | Drop {:.1}% (stale {}, bp {}) | Dec {:.2} ms | Pacing {:.1} ms | Pool {:.0}% ({}/{}) | Err {} | HW->SW {} | GL reset {}",
                 rates.received_fps,
@@ -681,34 +783,78 @@ impl AchlysSyncApp {
                 );
             }
 
-            ui.horizontal_wrapped(|ui| {
-                let sys_line = format!(
-                    "System: CPU {:.1}% | RAM {:.0} MB (priv {:.0} MB) | Threads {}",
-                    rates.cpu_percent,
-                    rates.ram_working_mb,
-                    rates.ram_private_mb,
-                    totals.sys_thread_count,
-                );
-                ui.label(
-                    egui::RichText::new(sys_line)
-                        .size(11.0)
-                        .color(pal.text_primary),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let sys_line = format!(
+                "System: CPU {:.1}% | RAM {:.0} MB (priv {:.0} MB) | Threads {}",
+                rates.cpu_percent,
+                rates.ram_working_mb,
+                rates.ram_private_mb,
+                totals.sys_thread_count,
+            );
+            if ui.available_width() >= 640.0 {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(&sys_line)
+                            .size(11.0)
+                            .color(pal.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if action_cursor(ui.small_button("Save Snapshot"), true)
+                            .on_hover_text("Save anonymized offline JSON snapshot to AppData")
+                            .clicked()
+                        {
+                            self.export_current_benchmark(session_snap);
+                        }
+                    });
+                });
+            } else {
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&sys_line)
+                                .size(11.0)
+                                .color(pal.text_primary),
+                        )
+                        .wrap(),
+                    );
                     if action_cursor(ui.small_button("Save Snapshot"), true)
                         .on_hover_text("Save anonymized offline JSON snapshot to AppData")
                         .clicked()
                     {
                         self.export_current_benchmark(session_snap);
                     }
-                    if let Some((ok, ref msg)) = self.benchmark_feedback {
-                        let col = if ok { pal.status_ok } else { pal.status_warn };
-                        ui.label(egui::RichText::new(msg).size(11.0).color(col));
-                    }
                 });
-            });
+            }
+            if let Some((ok, ref msg)) = self.benchmark_feedback {
+                let col = if ok { pal.status_ok } else { pal.status_warn };
+                ui.add(egui::Label::new(egui::RichText::new(msg).size(11.0).color(col)).wrap());
+            }
         });
     }
+}
+
+#[derive(Clone, Copy)]
+enum ToggleStyle {
+    Inactive,
+    Accent,
+    Warn,
+}
+
+fn toggle_button(
+    ui: &mut egui::Ui,
+    style: ToggleStyle,
+    label: &str,
+    pal: &Palette,
+    enabled: bool,
+) -> egui::Response {
+    let (fill, stroke_color, stroke_w, text_color) = match style {
+        ToggleStyle::Inactive => (pal.card, pal.border, 1.0, pal.text_primary),
+        ToggleStyle::Accent => (pal.accent, pal.accent_focus, 1.0, pal.accent_text),
+        ToggleStyle::Warn => (pal.card, pal.status_warn, 1.5, pal.status_warn),
+    };
+    let btn = egui::Button::new(egui::RichText::new(label).color(text_color))
+        .fill(fill)
+        .stroke(egui::Stroke::new(stroke_w, stroke_color));
+    action_cursor(ui.add_enabled(enabled, btn), enabled)
 }
 
 fn render_telemetry_footer(
@@ -743,8 +889,13 @@ fn render_telemetry_footer(
         } else {
             session_snap.metrics.transport_type.label()
         };
+        let bitrate_suffix = if session_snap.metrics.video_bitrate_mbps > 0.0 {
+            format!(" | {:.2} Mbps", session_snap.metrics.video_bitrate_mbps)
+        } else {
+            String::new()
+        };
         format!(
-            "{}x{} | {:.1} FPS | {:.1} ms | {} | {} | {}",
+            "{}x{} | {:.1} FPS | {:.1} ms | {} | {} | {}{}",
             session_snap.metrics.video_width,
             session_snap.metrics.video_height,
             session_snap.metrics.fps,
@@ -752,6 +903,7 @@ fn render_telemetry_footer(
             codec_short,
             session_snap.metrics.decoder_backend,
             link_label,
+            bitrate_suffix,
         )
     } else {
         "Waiting for stream telemetry".into()
@@ -760,7 +912,7 @@ fn render_telemetry_footer(
     // Keep telemetry on its own dedicated bottom row so FPS/codec never overlap buttons.
     let avail_w = ui.available_width();
     let short_audio = audio_status.as_ref().is_none_or(|(_, s)| s.len() <= 32);
-    if avail_w >= 620.0 && short_audio {
+    if avail_w >= 820.0 && short_audio {
         ui.horizontal(|ui| {
             if let Some((col, msg)) = &audio_status {
                 ui.label(egui::RichText::new(msg).size(11.5).color(*col));

@@ -1,0 +1,29 @@
+[package]
+name = "iphone-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace so the main Achlys Sync Cargo.toml and Cargo.lock remain untouched.
+[workspace]
+
+[dependencies]
+idevice = { version = "=0.1.68", default-features = false, features = [
+    "ring",
+    "amfi",
+    "pair",
+    "usbmuxd",
+    "core_device_proxy",
+    "tunnel_tcp_stack",
+    "rsd",
+    "mobile_image_mounter",
+    "cryptexd",
+    "tss",
+    "core_device",
+    "display_stream",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "io-util", "signal", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+plist = "1.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,5 +1,11 @@
+pub mod backend;
 pub mod metrics;
 pub mod session;
+
+pub use backend::{
+    DeviceBackend, InputEvent, NavAction, SessionError, SessionMetrics, SessionPhase,
+    SessionSnapshot, SessionStartRequest, TouchPhase, TransportKind,
+};
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

@@ -1,10 +1,9 @@
 use super::theme::{action_cursor, card_frame, primary_button, Palette};
 use super::AchlysSyncApp;
 use crate::adb::{
-    zeroize_string, AndroidDeviceInfo, ConnectionType, MdnsAdbService, MdnsServiceKind,
-    PreferredTransport,
+    zeroize_string, AndroidDeviceInfo, MdnsAdbService, MdnsServiceKind, PreferredTransport,
 };
-use crate::state::session::{SessionPhase, SessionSnapshot};
+use crate::state::backend::{SessionPhase, SessionSnapshot, TransportKind};
 use eframe::egui;
 
 impl AchlysSyncApp {
@@ -55,7 +54,148 @@ impl AchlysSyncApp {
         ui.separator();
         ui.add_space(12.0);
 
+        self.render_ios_section(ui, ctx, pal, session_snap);
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(12.0);
+
         self.render_wireless_section(ui, ctx, pal);
+    }
+
+    fn render_ios_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+        session_snap: &SessionSnapshot,
+    ) {
+        if self.ios_devices.is_empty() && !self.session.is_ios() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("iPhone (USB)")
+                    .size(14.0)
+                    .strong()
+                    .color(pal.text_primary),
+            );
+            if self.session.is_ios() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Use Android")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.switch_back_to_android();
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
+        if ui
+            .checkbox(&mut self.ios_auto_reconnect, "Auto-reconnect")
+            .on_hover_text(
+                "Automatically restore iPhone mirroring when the cable is plugged back in (never triggered after manual Stop)",
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .changed()
+            && !self.ios_auto_reconnect
+        {
+            self.ios_reconnect_after = None;
+        }
+        ui.add_space(4.0);
+
+        let devices = self.ios_devices.clone();
+        if devices.is_empty() {
+            card_frame(pal, pal.status_err, 10).show(ui, |ui| {
+                ui.colored_label(pal.status_err, "iPhone disconnected");
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Reconnect the Lightning/USB cable. Status updates automatically.",
+                    )
+                    .size(12.0)
+                    .color(pal.text_secondary),
+                );
+            });
+            return;
+        }
+
+        let is_streaming = matches!(session_snap.phase, SessionPhase::Active);
+        let is_starting = matches!(session_snap.phase, SessionPhase::Starting(_));
+        let is_error = matches!(session_snap.phase, SessionPhase::Error(_));
+        for dev in devices {
+            let selected = self.session.is_ios()
+                && self.selected_ios_udid.as_deref() == Some(dev.udid.as_str());
+            let border = if selected && is_error {
+                pal.status_err
+            } else if selected {
+                pal.accent_focus
+            } else {
+                pal.border
+            };
+            card_frame(pal, border, 10).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(&dev.name)
+                        .size(13.0)
+                        .strong()
+                        .color(pal.text_primary),
+                );
+                let meta = if dev.ios_version.is_empty() {
+                    format!("{} | USB", dev.product_type)
+                } else {
+                    format!(
+                        "{} | iOS {} ({}) | USB",
+                        dev.product_type, dev.ios_version, dev.build_version
+                    )
+                };
+                ui.label(
+                    egui::RichText::new(meta)
+                        .size(11.5)
+                        .color(pal.text_secondary),
+                );
+                ui.add_space(6.0);
+                if selected && is_streaming {
+                    ui.label(
+                        egui::RichText::new("Mirroring live (Phase 2A: video-only)")
+                            .size(11.5)
+                            .color(pal.status_ok),
+                    );
+                } else if selected && is_starting {
+                    ui.label(
+                        egui::RichText::new("Connecting stream...")
+                            .size(11.5)
+                            .color(pal.status_warn),
+                    );
+                } else if selected && is_error {
+                    let retry_note = if self.ios_auto_reconnect && !self.ios_manual_stop {
+                        if self.ios_reconnect_attempts >= 5 {
+                            "Auto-reconnect paused after 5 attempts — click Reconnect"
+                        } else {
+                            "Disconnected — auto-reconnecting..."
+                        }
+                    } else {
+                        "Disconnected / Error — ready to reconnect"
+                    };
+                    ui.label(
+                        egui::RichText::new(retry_note)
+                            .size(11.5)
+                            .color(pal.status_err),
+                    );
+                    ui.add_space(4.0);
+                    if action_cursor(ui.add(primary_button("Reconnect", pal)), true).clicked() {
+                        self.reconnect_active_device(ctx);
+                    }
+                } else if action_cursor(ui.add(primary_button("Mirror iPhone", pal)), true)
+                    .clicked()
+                {
+                    self.select_ios_device(dev.udid);
+                    self.start_mirroring_active_device(ctx);
+                }
+            });
+            ui.add_space(6.0);
+        }
     }
 
     fn render_unauthorized_card(
@@ -213,27 +353,27 @@ impl AchlysSyncApp {
             let active_type = if is_streaming {
                 session_snap.metrics.transport_type
             } else {
-                dev.connection_type
+                TransportKind::from(dev.connection_type)
             };
 
             let link_choices = [
                 (
                     dev.usb_serial.as_deref(),
-                    ConnectionType::Usb,
+                    TransportKind::Usb,
                     PreferredTransport::AutoFastestFirst,
                     "Use USB",
                     dev.usb_rtt_ms,
                 ),
                 (
                     dev.wifi_serial.as_deref(),
-                    ConnectionType::Wifi,
+                    TransportKind::Wifi,
                     PreferredTransport::WifiFirst,
                     "Use Wi-Fi",
                     dev.wifi_rtt_ms,
                 ),
                 (
                     dev.bt_pan_serial.as_deref(),
-                    ConnectionType::BluetoothPan,
+                    TransportKind::BluetoothPan,
                     PreferredTransport::BluetoothPanFirst,
                     "Use BT PAN",
                     dev.bt_pan_rtt_ms,

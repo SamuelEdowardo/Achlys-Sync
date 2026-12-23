@@ -2,7 +2,7 @@ use super::theme::{panel_card_frame, Palette};
 use super::{AchlysSyncApp, ActiveView};
 use crate::adb::PreferredTransport;
 use crate::audio::list_output_devices;
-use crate::state::session::{SessionPhase, SessionSnapshot};
+use crate::state::backend::{SessionPhase, SessionSnapshot};
 use crate::state::{
     AudioBufferMode, BitrateMode, CaptureOrientationMode, ConnectionPreference, HwDecodeMode,
     QualityPreset, ResolutionPreset, ThemeMode, VideoCodecMode,

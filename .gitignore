@@ -17,3 +17,8 @@
 /vendor/ffmpeg/include/libavdevice/
 /vendor/ffmpeg/include/libavfilter/
 /vendor/ffmpeg/include/libavformat/
+
+# Spike build artifacts, captured streams, and local DDI caches
+/spikes/*/target/
+/spikes/*/ddi/
+/spikes/*/out/

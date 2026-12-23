@@ -2,15 +2,13 @@ use crate::adb::{AdbClient, ConnectionType};
 use crate::audio::{AudioPipeline, AudioStreamConfig};
 use crate::input::controller::run_input_router;
 use crate::mirror::decoder::LatestFrameSlot;
-use crate::mirror::protocol::ControlMessage;
 use crate::mirror::server::{
     launch_server, ServerHandle, ServerLaunchConfig, ServerStreams, StreamScope,
 };
 use crate::mirror::video::{PacketPool, VideoEvent, VideoReceiver};
 use crate::mirror::VideoDecoderRunner;
-use crate::state::metrics::{
-    ComputedRates, CounterTotals, PipelineCounters, ProcessTelemetrySampler, RateTracker,
-};
+use crate::state::backend::{InputEvent, SessionError, TransportKind};
+use crate::state::metrics::{PipelineCounters, ProcessTelemetrySampler, RateTracker};
 use crate::state::{AppError, ConnectionPreference, MirrorSettings};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -21,77 +19,12 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
+pub use crate::state::backend::{SessionMetrics, SessionPhase, SessionSnapshot};
+
 const VIDEO_PACKET_CHANNEL_CAP: usize = 16;
 const CONTROL_CHANNEL_CAP: usize = 128;
 const SWITCH_CHANNEL_CAP: usize = 4;
 const SOCKET_SWAP_CAP: usize = 4;
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum SessionPhase {
-    Idle,
-    Starting(String),
-    Active,
-    Stopping,
-    Error(String),
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionMetrics {
-    pub device_name: String,
-    pub serial: String,
-    pub transport_type: ConnectionType,
-    pub video_transport: Option<ConnectionType>,
-    pub audio_transport: Option<ConnectionType>,
-    pub multi_link_active: bool,
-    pub video_codec_label: String,
-    pub video_width: u32,
-    pub video_height: u32,
-    pub fps: f32,
-    pub decode_latency_ms: f32,
-    pub decoder_backend: String,
-    pub audio_active: bool,
-    pub audio_note: Option<String>,
-    pub totals: CounterTotals,
-    pub rates: ComputedRates,
-}
-
-impl Default for SessionMetrics {
-    fn default() -> Self {
-        Self {
-            device_name: String::new(),
-            serial: String::new(),
-            transport_type: ConnectionType::Usb,
-            video_transport: None,
-            audio_transport: None,
-            multi_link_active: false,
-            video_codec_label: String::from("H.264 (AVC)"),
-            video_width: 0,
-            video_height: 0,
-            fps: 0.0,
-            decode_latency_ms: 0.0,
-            decoder_backend: String::from("Automatic"),
-            audio_active: false,
-            audio_note: None,
-            totals: CounterTotals::default(),
-            rates: ComputedRates::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionSnapshot {
-    pub phase: SessionPhase,
-    pub metrics: SessionMetrics,
-}
-
-impl Default for SessionSnapshot {
-    fn default() -> Self {
-        Self {
-            phase: SessionPhase::Idle,
-            metrics: SessionMetrics::default(),
-        }
-    }
-}
 
 enum SessionCommand {
     SwitchTransport(String),
@@ -100,7 +33,7 @@ enum SessionCommand {
 
 struct ActiveSession {
     cancel_tx: watch::Sender<bool>,
-    control_tx: mpsc::Sender<ControlMessage>,
+    input_tx: mpsc::Sender<InputEvent>,
     failover_tx: watch::Sender<Option<String>>,
     offload_tx: watch::Sender<Option<String>>,
     cmd_tx: mpsc::Sender<SessionCommand>,
@@ -192,8 +125,8 @@ impl SessionManager {
         self.snapshot_rx.borrow().clone()
     }
 
-    pub fn control_sender(&self) -> Option<mpsc::Sender<ControlMessage>> {
-        self.active.as_ref().map(|a| a.control_tx.clone())
+    pub fn input_sender(&self) -> Option<mpsc::Sender<InputEvent>> {
+        self.active.as_ref().map(|a| a.input_tx.clone())
     }
 
     pub fn is_busy(&self) -> bool {
@@ -220,7 +153,7 @@ impl SessionManager {
         self.latest_frame.clear();
         self.counters.reset_stream_counters();
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let (control_tx, control_rx) = mpsc::channel::<ControlMessage>(CONTROL_CHANNEL_CAP);
+        let (input_tx, input_rx) = mpsc::channel::<InputEvent>(CONTROL_CHANNEL_CAP);
         let (failover_tx, failover_rx) = watch::channel(fallback_serial);
         let (offload_tx, offload_rx) = watch::channel(audio_offload_serial);
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(SWITCH_CHANNEL_CAP);
@@ -234,7 +167,7 @@ impl SessionManager {
             metrics: SessionMetrics {
                 device_name: initial_device_name,
                 serial: serial.clone(),
-                transport_type,
+                transport_type: TransportKind::from(transport_type),
                 video_codec_label: settings.video_codec.label().to_string(),
                 ..Default::default()
             },
@@ -258,14 +191,12 @@ impl SessionManager {
         };
 
         let coordinator_task = self.runtime.spawn(async move {
-            runtime_ctx
-                .run_lifecycle(serial, settings, control_rx)
-                .await;
+            runtime_ctx.run_lifecycle(serial, settings, input_rx).await;
         });
 
         self.active = Some(ActiveSession {
             cancel_tx,
-            control_tx,
+            input_tx,
             failover_tx,
             offload_tx,
             cmd_tx,
@@ -280,7 +211,7 @@ impl SessionManager {
 
         update_phase(&self.snapshot_tx, SessionPhase::Stopping);
         let _ = active.cancel_tx.send(true);
-        drop(active.control_tx);
+        drop(active.input_tx);
         drop(active.cmd_tx);
 
         // Bound wait on UI thread and force abort if ADB/socket teardown stalls so GUI never freezes.
@@ -370,14 +301,14 @@ impl SessionRuntime {
         mut self,
         mut current_serial: String,
         mut settings: MirrorSettings,
-        control_rx: mpsc::Receiver<ControlMessage>,
+        input_rx: mpsc::Receiver<InputEvent>,
     ) {
         let (input_socket_tx, input_socket_rx) =
             mpsc::channel::<Option<TcpStream>>(SOCKET_SWAP_CAP);
         let input_task = {
             let cancel_rx = self.cancel_rx.clone();
             tokio::spawn(async move {
-                run_input_router(input_socket_rx, control_rx, cancel_rx).await;
+                run_input_router(input_socket_rx, input_rx, cancel_rx).await;
             })
         };
 
@@ -573,7 +504,7 @@ impl SessionRuntime {
                 update_phase_and_repaint(
                     &self.snapshot_tx,
                     &self.egui_ctx,
-                    SessionPhase::Error(err.to_string()),
+                    SessionPhase::Error(SessionError::from(err).to_string()),
                 );
                 return;
             }
@@ -591,7 +522,7 @@ impl SessionRuntime {
     ) {
         self.snapshot_tx.send_modify(|s| {
             s.metrics.serial = serial.to_string();
-            s.metrics.transport_type = transport;
+            s.metrics.transport_type = TransportKind::from(transport);
             s.metrics.video_transport = None;
             s.metrics.audio_transport = None;
             s.metrics.multi_link_active = false;
@@ -619,9 +550,9 @@ impl SessionRuntime {
         self.snapshot_tx.send_modify(|s| {
             s.phase = SessionPhase::Active;
             s.metrics.serial = serial.to_string();
-            s.metrics.transport_type = video_transport;
-            s.metrics.video_transport = Some(video_transport);
-            s.metrics.audio_transport = audio_transport;
+            s.metrics.transport_type = TransportKind::from(video_transport);
+            s.metrics.video_transport = Some(TransportKind::from(video_transport));
+            s.metrics.audio_transport = audio_transport.map(TransportKind::from);
             s.metrics.multi_link_active = multi_link_active;
             s.metrics.video_codec_label = settings.video_codec.label().to_string();
             if !device_name.is_empty() {

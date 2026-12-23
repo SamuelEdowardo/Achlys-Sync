@@ -2,11 +2,14 @@ use crate::mirror::protocol::{
     key_action, motion_action, motion_buttons, ControlMessage, POINTER_ID_GENERIC_FINGER,
     POINTER_ID_MOUSE,
 };
+use crate::state::backend::{InputEvent, TouchPhase};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
+
+pub use crate::state::backend::NavAction;
 
 /// Active display rectangle inside the Mirror Viewer after aspect-ratio preservation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,17 +99,9 @@ pub fn map_viewer_to_android(
     Some((x, y))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NavAction {
-    Home,
-    Back,
-    RecentApps,
-    Rotate,
-}
-
 /// Non-blocking input dispatcher and viewer state tracker.
 pub struct InputController {
-    tx: mpsc::Sender<ControlMessage>,
+    tx: mpsc::Sender<InputEvent>,
     primary_down: bool,
     secondary_down: bool,
     touch_simulation: bool,
@@ -116,7 +111,7 @@ pub struct InputController {
 }
 
 impl InputController {
-    pub fn new(tx: mpsc::Sender<ControlMessage>) -> Self {
+    pub fn new(tx: mpsc::Sender<InputEvent>) -> Self {
         Self {
             tx,
             primary_down: false,
@@ -135,8 +130,7 @@ impl InputController {
     pub fn set_input_locked(&mut self, locked: bool) {
         if locked && !self.input_locked && self.primary_down {
             let pos = self.last_android_pos.unwrap_or((0, 0));
-            let pointer_id = self.active_pointer_id();
-            self.send_touch(motion_action::UP, pointer_id, pos, 0.0, (0, 0));
+            self.send_touch(TouchPhase::Up, pos);
             self.primary_down = false;
         }
         self.input_locked = locked;
@@ -147,27 +141,19 @@ impl InputController {
     }
 
     pub fn trigger_display_power(&self, on: bool) {
-        self.send(ControlMessage::SetDisplayPower { on });
+        self.send(InputEvent::SetDisplayPower(on));
     }
 
     pub fn trigger_reset_video(&self) {
-        self.send(ControlMessage::ResetVideo);
+        self.send(InputEvent::ResetVideo);
     }
 
     pub fn trigger_set_clipboard(&self, text: String, paste: bool) {
-        let seq = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
-        self.send(ControlMessage::SetClipboard {
-            sequence: seq,
-            paste,
-            text,
-        });
+        self.send(InputEvent::SetClipboard { text, paste });
     }
 
-    fn send(&self, msg: ControlMessage) {
-        match self.tx.try_send(msg) {
+    fn send(&self, ev: InputEvent) {
+        match self.tx.try_send(ev) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(dropped)) => {
                 if !dropped.is_droppable_motion() {
@@ -179,81 +165,22 @@ impl InputController {
     }
 
     pub fn trigger_nav(&self, action: NavAction) {
-        match action {
-            NavAction::Home => {
-                self.send_keycode_tap(3); // AKEYCODE_HOME
-            }
-            NavAction::Back => {
-                self.send(ControlMessage::BackOrScreenOn {
-                    action: key_action::DOWN,
-                });
-                self.send(ControlMessage::BackOrScreenOn {
-                    action: key_action::UP,
-                });
-            }
-            NavAction::RecentApps => {
-                self.send_keycode_tap(187); // AKEYCODE_APP_SWITCH
-            }
-            NavAction::Rotate => {
-                self.send(ControlMessage::RotateDevice);
-            }
-        }
+        self.send(InputEvent::Nav(action));
     }
 
-    fn send_keycode_tap(&self, keycode: u32) {
-        self.send(ControlMessage::InjectKeycode {
-            action: key_action::DOWN,
-            keycode,
-            repeat: 0,
-            metastate: 0,
-        });
-        self.send(ControlMessage::InjectKeycode {
-            action: key_action::UP,
-            keycode,
-            repeat: 0,
-            metastate: 0,
-        });
-    }
-
-    fn active_pointer_id(&self) -> u64 {
-        if self.touch_simulation {
-            POINTER_ID_GENERIC_FINGER
-        } else {
-            POINTER_ID_MOUSE
-        }
-    }
-
-    fn pointer_button_mask(&self) -> u32 {
-        if self.touch_simulation {
-            0
-        } else {
-            motion_buttons::PRIMARY
-        }
-    }
-
-    fn send_touch(
-        &self,
-        action: u8,
-        pointer_id: u64,
-        pos: (i32, i32),
-        pressure: f32,
-        buttons: (u32, u32),
-    ) {
+    fn send_touch(&self, phase: TouchPhase, pos: (i32, i32)) {
         let (screen_width, screen_height) = self.last_screen_size;
-        self.send(ControlMessage::InjectTouch {
-            action,
-            pointer_id,
+        self.send(InputEvent::Touch {
+            phase,
             x: pos.0,
             y: pos.1,
             screen_width,
             screen_height,
-            pressure,
-            action_button: buttons.0,
-            buttons: buttons.1,
+            touch_simulation: self.touch_simulation,
         });
     }
 
-    /// Processes egui viewer pointer and keyboard events and enqueues Android control messages.
+    /// Processes egui viewer pointer and keyboard events and enqueues backend input events.
     pub fn handle_viewer_input(
         &mut self,
         ui: &egui::Ui,
@@ -295,8 +222,6 @@ impl InputController {
             self.trigger_nav(NavAction::Back);
         }
 
-        let pointer_id = self.active_pointer_id();
-        let btn_mask = self.pointer_button_mask();
         let primary_is_down = ui.input(|i| i.pointer.primary_down());
         let primary_pressed =
             response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
@@ -306,36 +231,24 @@ impl InputController {
             if let Some(pos) = mapped {
                 self.primary_down = true;
                 self.last_android_pos = Some(pos);
-                self.send_touch(
-                    motion_action::DOWN,
-                    pointer_id,
-                    pos,
-                    1.0,
-                    (btn_mask, btn_mask),
-                );
+                self.send_touch(TouchPhase::Down, pos);
             }
         } else if self.primary_down && primary_is_down {
             if let Some(pos) = mapped {
                 if self.last_android_pos != Some(pos) {
                     self.last_android_pos = Some(pos);
-                    self.send_touch(motion_action::MOVE, pointer_id, pos, 1.0, (0, btn_mask));
+                    self.send_touch(TouchPhase::Move, pos);
                 }
             }
         } else if self.primary_down && !primary_is_down {
             self.primary_down = false;
             let pos = mapped.or(self.last_android_pos).unwrap_or((0, 0));
-            self.send_touch(motion_action::UP, pointer_id, pos, 0.0, (btn_mask, 0));
+            self.send_touch(TouchPhase::Up, pos);
         } else if !self.touch_simulation && response.hovered() {
             if let Some(pos) = mapped {
                 if self.last_android_pos != Some(pos) {
                     self.last_android_pos = Some(pos);
-                    self.send_touch(
-                        motion_action::HOVER_MOVE,
-                        POINTER_ID_MOUSE,
-                        pos,
-                        0.0,
-                        (0, 0),
-                    );
+                    self.send_touch(TouchPhase::Hover, pos);
                 }
             }
         }
@@ -358,14 +271,13 @@ impl InputController {
         }
         if let Some((ax, ay)) = mapped {
             let (sw, sh) = self.last_screen_size;
-            self.send(ControlMessage::InjectScroll {
+            self.send(InputEvent::Scroll {
                 x: ax,
                 y: ay,
                 screen_width: sw,
                 screen_height: sh,
                 hscroll: (scroll.x / 40.0).clamp(-16.0, 16.0),
                 vscroll: (scroll.y / 40.0).clamp(-16.0, 16.0),
-                buttons: 0,
             });
         }
     }
@@ -376,7 +288,7 @@ impl InputController {
             match ev {
                 egui::Event::Text(text) => {
                     if !text.is_empty() && !text.chars().all(|c| c.is_control()) {
-                        self.send(ControlMessage::InjectText { text });
+                        self.send(InputEvent::Text(text));
                     }
                 }
                 egui::Event::Key {
@@ -385,26 +297,53 @@ impl InputController {
                     repeat,
                     modifiers,
                     ..
-                } => {
-                    // Send keycode for non-character/control keys or when modifiers (Ctrl/Alt) are held.
-                    if let Some(android_key) = map_egui_key_to_android(key, modifiers) {
-                        let metastate = map_egui_modifiers_to_android(modifiers);
-                        self.send(ControlMessage::InjectKeycode {
-                            action: if pressed {
-                                key_action::DOWN
-                            } else {
-                                key_action::UP
-                            },
-                            keycode: android_key,
-                            repeat: u32::from(repeat),
-                            metastate,
-                        });
-                    }
+                } if is_forwarded_key(key, modifiers) => {
+                    self.send(InputEvent::Key {
+                        key,
+                        pressed,
+                        repeat,
+                        modifiers,
+                    });
                 }
                 _ => {}
             }
         }
     }
+}
+
+fn is_forwarded_key(key: egui::Key, modifiers: egui::Modifiers) -> bool {
+    use egui::Key;
+    modifiers.ctrl
+        || modifiers.alt
+        || matches!(
+            key,
+            Key::Enter
+                | Key::Backspace
+                | Key::Delete
+                | Key::Tab
+                | Key::Escape
+                | Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Insert
+                | Key::F1
+                | Key::F2
+                | Key::F3
+                | Key::F4
+                | Key::F5
+                | Key::F6
+                | Key::F7
+                | Key::F8
+                | Key::F9
+                | Key::F10
+                | Key::F11
+                | Key::F12
+        )
 }
 
 pub fn map_egui_modifiers_to_android(m: egui::Modifiers) -> u32 {
@@ -462,13 +401,171 @@ pub fn map_egui_key_to_android(key: egui::Key, modifiers: egui::Modifiers) -> Op
     }
 }
 
-/// Dedicated async writer task forwarding queued control messages to the active transport socket.
+/// Android `AKEYCODE_SLEEP` — transitions `PowerManager` to asleep so OEM HWC drivers
+/// that keep `mWakefulness == Awake` during `POWER_MODE_OFF` actually re-power on wakeup.
+const AKEYCODE_SLEEP: u32 = 223;
+/// Android `AKEYCODE_WAKEUP` — wakes sleeping screen without toggling an already-on screen off.
+const AKEYCODE_WAKEUP: u32 = 224;
+const WAKE_PULSE_SETTLE_DELAY: Duration = Duration::from_millis(60);
+const WAKE_PULSE_ASLEEP_DELAY: Duration = Duration::from_millis(220);
+
+fn push_keycode_tap(out: &mut Vec<ControlMessage>, keycode: u32) {
+    out.push(ControlMessage::InjectKeycode {
+        action: key_action::DOWN,
+        keycode,
+        repeat: 0,
+        metastate: 0,
+    });
+    out.push(ControlMessage::InjectKeycode {
+        action: key_action::UP,
+        keycode,
+        repeat: 0,
+        metastate: 0,
+    });
+}
+
+fn translate_input_to_scrcpy(ev: InputEvent, out: &mut Vec<ControlMessage>) {
+    match ev {
+        InputEvent::Touch {
+            phase,
+            x,
+            y,
+            screen_width,
+            screen_height,
+            touch_simulation,
+        } => {
+            let pointer_id = if touch_simulation {
+                POINTER_ID_GENERIC_FINGER
+            } else {
+                POINTER_ID_MOUSE
+            };
+            let btn_mask = if touch_simulation {
+                0
+            } else {
+                motion_buttons::PRIMARY
+            };
+            let (action, effective_pid, pressure, action_button, buttons) = match phase {
+                TouchPhase::Down => (motion_action::DOWN, pointer_id, 1.0, btn_mask, btn_mask),
+                TouchPhase::Move => (motion_action::MOVE, pointer_id, 1.0, 0, btn_mask),
+                TouchPhase::Up => (motion_action::UP, pointer_id, 0.0, btn_mask, 0),
+                TouchPhase::Hover => (motion_action::HOVER_MOVE, POINTER_ID_MOUSE, 0.0, 0, 0),
+            };
+            out.push(ControlMessage::InjectTouch {
+                action,
+                pointer_id: effective_pid,
+                x,
+                y,
+                screen_width,
+                screen_height,
+                pressure,
+                action_button,
+                buttons,
+            });
+        }
+        InputEvent::Scroll {
+            x,
+            y,
+            screen_width,
+            screen_height,
+            hscroll,
+            vscroll,
+        } => out.push(ControlMessage::InjectScroll {
+            x,
+            y,
+            screen_width,
+            screen_height,
+            hscroll,
+            vscroll,
+            buttons: 0,
+        }),
+        InputEvent::Key {
+            key,
+            pressed,
+            repeat,
+            modifiers,
+        } => {
+            if let Some(keycode) = map_egui_key_to_android(key, modifiers) {
+                let metastate = map_egui_modifiers_to_android(modifiers);
+                out.push(ControlMessage::InjectKeycode {
+                    action: if pressed {
+                        key_action::DOWN
+                    } else {
+                        key_action::UP
+                    },
+                    keycode,
+                    repeat: u32::from(repeat),
+                    metastate,
+                });
+            }
+        }
+        InputEvent::Text(text) => out.push(ControlMessage::InjectText { text }),
+        InputEvent::Nav(action) => match action {
+            NavAction::Home => push_keycode_tap(out, 3), // AKEYCODE_HOME
+            NavAction::Back => {
+                out.push(ControlMessage::BackOrScreenOn {
+                    action: key_action::DOWN,
+                });
+                out.push(ControlMessage::BackOrScreenOn {
+                    action: key_action::UP,
+                });
+            }
+            NavAction::RecentApps => push_keycode_tap(out, 187), // AKEYCODE_APP_SWITCH
+            NavAction::Rotate => out.push(ControlMessage::RotateDevice),
+        },
+        InputEvent::SetClipboard { text, paste } => {
+            let sequence = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u64;
+            out.push(ControlMessage::SetClipboard {
+                sequence,
+                paste,
+                text,
+            });
+        }
+        InputEvent::SetDisplayPower(on) => {
+            out.push(ControlMessage::SetDisplayPower { on });
+            if on {
+                push_keycode_tap(out, AKEYCODE_WAKEUP);
+            }
+        }
+        InputEvent::ResetVideo => out.push(ControlMessage::ResetVideo),
+    }
+}
+
+async fn write_control_messages(
+    stream: &mut TcpStream,
+    msgs: &[ControlMessage],
+    buf: &mut Vec<u8>,
+) -> bool {
+    for msg in msgs {
+        msg.serialize(buf);
+        if let Err(err) = tokio::time::timeout(Duration::from_secs(2), stream.write_all(buf)).await
+        {
+            warn!("Control socket write error: {:?}", err);
+            let _ = stream.shutdown().await;
+            return false;
+        }
+    }
+    true
+}
+
+async fn sleep_or_cancel(delay: Duration, cancel_rx: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => false,
+        _ = tokio::time::sleep(delay) => true,
+    }
+}
+
+/// Dedicated async writer task forwarding queued input events to the active transport socket.
 pub async fn run_input_router(
     mut socket_rx: mpsc::Receiver<Option<TcpStream>>,
-    mut rx: mpsc::Receiver<ControlMessage>,
+    mut rx: mpsc::Receiver<InputEvent>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let mut buf = Vec::with_capacity(512);
+    let mut msgs = Vec::with_capacity(4);
     let mut current_stream: Option<TcpStream> = None;
     loop {
         tokio::select! {
@@ -486,16 +583,39 @@ pub async fn run_input_router(
                 }
                 current_stream = next_stream;
             }
-            maybe_msg = rx.recv() => {
-                let Some(msg) = maybe_msg else {
+            maybe_ev = rx.recv() => {
+                let Some(ev) = maybe_ev else {
                     break;
                 };
+                let is_power_on = matches!(ev, InputEvent::SetDisplayPower(true));
                 if let Some(ref mut stream) = current_stream {
-                    msg.serialize(&mut buf);
-                    if let Err(err) = tokio::time::timeout(Duration::from_secs(2), stream.write_all(&buf)).await {
-                        warn!("Control socket write error: {:?}", err);
-                        let _ = stream.shutdown().await;
+                    msgs.clear();
+                    translate_input_to_scrcpy(ev, &mut msgs);
+                    if !write_control_messages(stream, &msgs, &mut buf).await {
                         current_stream = None;
+                        continue;
+                    }
+                    // On Android 15 OEM ROMs (e.g. Transsion XOS / MediaTek), `POWER_MODE_OFF`
+                    // leaves `mWakefulness == Awake` so neither `SetDisplayPower(true)` nor a bare
+                    // `AKEYCODE_WAKEUP` restores the backlight; cycling SLEEP -> WAKEUP forces HWC on.
+                    if is_power_on {
+                        if !sleep_or_cancel(WAKE_PULSE_SETTLE_DELAY, &mut cancel_rx).await {
+                            break;
+                        }
+                        msgs.clear();
+                        push_keycode_tap(&mut msgs, AKEYCODE_SLEEP);
+                        if !write_control_messages(stream, &msgs, &mut buf).await {
+                            current_stream = None;
+                            continue;
+                        }
+                        if !sleep_or_cancel(WAKE_PULSE_ASLEEP_DELAY, &mut cancel_rx).await {
+                            break;
+                        }
+                        msgs.clear();
+                        push_keycode_tap(&mut msgs, AKEYCODE_WAKEUP);
+                        if !write_control_messages(stream, &msgs, &mut buf).await {
+                            current_stream = None;
+                        }
                     }
                 }
             }
@@ -503,5 +623,41 @@ pub async fn run_input_router(
     }
     if let Some(mut stream) = current_stream {
         let _ = stream.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_power_on_restores_mode_and_sends_wakeup() {
+        let mut msgs = Vec::new();
+        translate_input_to_scrcpy(InputEvent::SetDisplayPower(true), &mut msgs);
+        assert_eq!(
+            msgs,
+            vec![
+                ControlMessage::SetDisplayPower { on: true },
+                ControlMessage::InjectKeycode {
+                    action: key_action::DOWN,
+                    keycode: AKEYCODE_WAKEUP,
+                    repeat: 0,
+                    metastate: 0,
+                },
+                ControlMessage::InjectKeycode {
+                    action: key_action::UP,
+                    keycode: AKEYCODE_WAKEUP,
+                    repeat: 0,
+                    metastate: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn display_power_off_only_sets_power_mode_off() {
+        let mut msgs = Vec::new();
+        translate_input_to_scrcpy(InputEvent::SetDisplayPower(false), &mut msgs);
+        assert_eq!(msgs, vec![ControlMessage::SetDisplayPower { on: false }]);
     }
 }

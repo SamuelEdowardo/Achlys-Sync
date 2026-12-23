@@ -9,6 +9,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FFMPEG_INCLUDE_DIR");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rustc-link-lib=user32");
+        println!("cargo:rustc-link-lib=ole32");
+        println!("cargo:rustc-link-lib=shell32");
+        println!("cargo:rustc-link-lib=uuid");
     }
 
     let include_dir = std::env::var_os("FFMPEG_INCLUDE_DIR")

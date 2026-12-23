@@ -330,8 +330,16 @@ impl AchlysSyncApp {
                             .color(pal.text_secondary),
                     );
                 }
+                if let Some((ok, ref msg)) = self.ddi_import_feedback {
+                    ui.add_space(6.0);
+                    let color = if ok { pal.status_ok } else { pal.status_err };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(msg).size(12.0).color(color)).wrap(),
+                    );
+                }
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
+                let is_ddi_error = self.session.is_ios() && err_msg.starts_with("DDI:");
+                ui.horizontal_wrapped(|ui| {
                     if self.can_start_active_device()
                         && ui
                             .add(primary_button("Reconnect", pal))
@@ -340,6 +348,24 @@ impl AchlysSyncApp {
                     {
                         self.reconnect_active_device(ctx);
                     }
+                    if is_ddi_error {
+                        let build_version = self
+                            .active_ios_device()
+                            .map(|d| d.build_version.clone())
+                            .unwrap_or_default();
+                        let label = if self.ddi_import_busy {
+                            "Importing..."
+                        } else {
+                            "Import DDI Folder..."
+                        };
+                        if ui
+                            .add_enabled(!self.ddi_import_busy, egui::Button::new(label))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.trigger_ddi_manual_import(ctx.clone(), build_version, false);
+                        }
+                    }
                     if ui
                         .button("Dismiss")
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -347,6 +373,7 @@ impl AchlysSyncApp {
                     {
                         self.ios_manual_stop = true;
                         self.ios_reconnect_after = None;
+                        self.ddi_import_feedback = None;
                         self.session.clear_error_to_idle();
                     }
                 });

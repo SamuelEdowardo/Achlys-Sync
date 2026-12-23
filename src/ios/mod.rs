@@ -1,6 +1,11 @@
+pub mod ddi;
 pub mod hid;
 pub mod session;
 
+pub use ddi::{
+    verify_and_import_ddi_dir, DdiConsentDecision, DdiConsentReason, DdiConsentRequest,
+    DdiImportResult,
+};
 pub use session::IosBackend;
 
 use idevice::lockdown::LockdownClient;

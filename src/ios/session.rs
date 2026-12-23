@@ -1,3 +1,8 @@
+use crate::ios::ddi::{
+    appdata_ddi_target_dir, copy_ddi_to_dir, download_and_verify_ddi, locate_verified_local_ddi,
+    lookup_ddi_manifest, DdiCacheValidation, DdiConsentDecision, DdiConsentReason,
+    DdiConsentRequest, DdiDownloadError, DDI_REQUIRED_FILES,
+};
 use crate::ios::hid::{run_ios_hid_worker, IosHidBridge};
 use crate::mirror::decoder::LatestFrameSlot;
 use crate::mirror::protocol::CODEC_ID_H265;
@@ -281,6 +286,15 @@ fn remove_app_pairing_file(udid: &str) {
     }
 }
 
+type PendingDdiConsent = Arc<
+    Mutex<
+        Option<(
+            DdiConsentRequest,
+            tokio::sync::oneshot::Sender<DdiConsentDecision>,
+        )>,
+    >,
+>;
+
 /// Manages one active iOS DisplayService mirroring session over USB CoreDevice tunnel.
 pub struct IosBackend {
     runtime: Handle,
@@ -290,6 +304,7 @@ pub struct IosBackend {
     snapshot_rx: watch::Receiver<SessionSnapshot>,
     session_gen: Arc<AtomicU64>,
     input_tx: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
+    pending_ddi_consent: PendingDdiConsent,
     /// In-memory pairing cache (never persisted to disk/repo) so rapid unplug/replug avoids re-prompting Trust.
     cached_pairings: Arc<Mutex<HashMap<String, PairingFile>>>,
     active: Option<ActiveIosSession>,
@@ -310,8 +325,27 @@ impl IosBackend {
             snapshot_rx,
             session_gen: Arc::new(AtomicU64::new(0)),
             input_tx: Arc::new(Mutex::new(None)),
+            pending_ddi_consent: Arc::new(Mutex::new(None)),
             cached_pairings: Arc::new(Mutex::new(HashMap::new())),
             active: None,
+        }
+    }
+
+    pub fn pending_ddi_consent(&self) -> Option<DdiConsentRequest> {
+        self.pending_ddi_consent
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(req, _)| req.clone()))
+    }
+
+    pub fn respond_ddi_consent(&self, decision: DdiConsentDecision) {
+        let sender = self
+            .pending_ddi_consent
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take().map(|(_, tx)| tx));
+        if let Some(tx) = sender {
+            let _ = tx.send(decision);
         }
     }
 
@@ -370,9 +404,13 @@ impl IosBackend {
         let latest_frame = Arc::clone(&self.latest_frame);
         let session_gen = Arc::clone(&self.session_gen);
         let input_tx_slot = Arc::clone(&self.input_tx);
+        let pending_ddi_consent = Arc::clone(&self.pending_ddi_consent);
         let cached_pairings = Arc::clone(&self.cached_pairings);
         let runtime = self.runtime.clone();
         if let Ok(mut g) = input_tx_slot.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = pending_ddi_consent.lock() {
             *g = None;
         }
 
@@ -408,12 +446,16 @@ impl IosBackend {
                     session_gen: Arc::clone(&session_gen),
                     gen,
                     input_tx_slot: Arc::clone(&input_tx_slot),
+                    pending_ddi_consent: Arc::clone(&pending_ddi_consent),
                     cached_pairings,
                     cancel_rx,
                     egui_ctx: egui_ctx.clone(),
                 }));
 
                 if let Ok(mut g) = input_tx_slot.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = pending_ddi_consent.lock() {
                     *g = None;
                 }
                 if session_gen.load(Ordering::Acquire) != gen {
@@ -453,6 +495,9 @@ impl IosBackend {
     fn stop_session_internal(&mut self) -> bool {
         self.session_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut g) = self.input_tx.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.pending_ddi_consent.lock() {
             *g = None;
         }
         let mut clean_join = true;
@@ -508,6 +553,9 @@ impl Drop for IosBackend {
         if let Ok(mut g) = self.input_tx.lock() {
             *g = None;
         }
+        if let Ok(mut g) = self.pending_ddi_consent.lock() {
+            *g = None;
+        }
         if let Some(active) = self.active.take() {
             let _ = active.cancel_tx.send(true);
         }
@@ -551,118 +599,6 @@ fn update_status(
 
 fn is_cancelled(cancel_rx: &watch::Receiver<bool>) -> bool {
     *cancel_rx.borrow()
-}
-
-const DDI_REQUIRED_FILES: [&str; 3] = ["Image.dmg", "BuildManifest.plist", "Image.dmg.trustcache"];
-
-fn push_unique_path(out: &mut Vec<PathBuf>, p: PathBuf) {
-    if !out.iter().any(|existing| existing == &p) {
-        out.push(p);
-    }
-}
-
-fn appdata_ddi_target_dir(build_version: &str) -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    let base = PathBuf::from(appdata).join("AchlysSync").join("ddi");
-    if build_version.is_empty() {
-        Some(base)
-    } else {
-        Some(base.join(build_version))
-    }
-}
-
-fn build_ddi_search_paths(
-    build_version: &str,
-    appdata_dir: Option<PathBuf>,
-    exe_path: Option<PathBuf>,
-    cwd_path: Option<PathBuf>,
-) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-
-    // 1. Primary persistent per-user cache: %APPDATA%\AchlysSync\ddi\<build> (then base dir).
-    if let Some(appdata) = appdata_dir {
-        let base = appdata.join("AchlysSync").join("ddi");
-        if !build_version.is_empty() {
-            push_unique_path(&mut paths, base.join(build_version));
-        }
-        push_unique_path(&mut paths, base);
-    }
-
-    // 2. Relative to executable directory (independent of process working directory).
-    if let Some(exe_dir) = exe_path.and_then(|p| p.parent().map(PathBuf::from)) {
-        for sub in ["ddi", "resources\\ddi"] {
-            let base = exe_dir.join(sub);
-            if !build_version.is_empty() {
-                push_unique_path(&mut paths, base.join(build_version));
-            }
-            push_unique_path(&mut paths, base);
-        }
-
-        // 3. Dev fallback relative to exe ancestors (handles dist\Achlys-Sync\ and target\release\).
-        let mut ancestor = exe_dir.as_path();
-        for _ in 0..4 {
-            let spike_base = ancestor.join("spikes").join("iphone_spike").join("ddi");
-            if !build_version.is_empty() {
-                push_unique_path(&mut paths, spike_base.join(build_version));
-            }
-            push_unique_path(&mut paths, spike_base);
-            let Some(parent) = ancestor.parent() else {
-                break;
-            };
-            ancestor = parent;
-        }
-    }
-
-    // 4. Last-resort cwd dev fallback.
-    if let Some(cwd) = cwd_path {
-        let spike_base = cwd.join("spikes").join("iphone_spike").join("ddi");
-        if !build_version.is_empty() {
-            push_unique_path(&mut paths, spike_base.join(build_version));
-        }
-        push_unique_path(&mut paths, spike_base);
-    }
-
-    paths
-}
-
-fn default_ddi_search_paths(build_version: &str) -> Vec<PathBuf> {
-    build_ddi_search_paths(
-        build_version,
-        std::env::var_os("APPDATA").map(PathBuf::from),
-        std::env::current_exe().ok(),
-        std::env::current_dir().ok(),
-    )
-}
-
-fn is_valid_ddi_dir(dir: &std::path::Path) -> bool {
-    DDI_REQUIRED_FILES
-        .iter()
-        .all(|name| dir.join(name).is_file())
-}
-
-fn locate_local_ddi(build_version: &str) -> (Option<PathBuf>, Vec<PathBuf>) {
-    let searched = default_ddi_search_paths(build_version);
-    let found = searched.iter().find(|dir| is_valid_ddi_dir(dir)).cloned();
-    (found, searched)
-}
-
-fn copy_ddi_to_dir(src_dir: &std::path::Path, dest_dir: &std::path::Path) -> std::io::Result<()> {
-    if src_dir == dest_dir {
-        return Ok(());
-    }
-    std::fs::create_dir_all(dest_dir)?;
-    for name in DDI_REQUIRED_FILES {
-        let src = src_dir.join(name);
-        let dst = dest_dir.join(name);
-        let same_size = match (std::fs::metadata(&src), std::fs::metadata(&dst)) {
-            (Ok(sm), Ok(dm)) => dm.is_file() && sm.len() == dm.len(),
-            _ => false,
-        };
-        if !same_size {
-            std::fs::copy(&src, &dst)?;
-        }
-    }
-    Ok(())
 }
 
 fn cache_mounted_ddi(src_dir: &std::path::Path, build_version: &str) -> Option<PathBuf> {
@@ -769,6 +705,7 @@ struct IosSessionCtx {
     session_gen: Arc<AtomicU64>,
     gen: u64,
     input_tx_slot: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
+    pending_ddi_consent: PendingDdiConsent,
     cached_pairings: Arc<Mutex<HashMap<String, PairingFile>>>,
     cancel_rx: watch::Receiver<bool>,
     egui_ctx: egui::Context,
@@ -786,6 +723,7 @@ async fn run_ios_session(ctx: IosSessionCtx) -> Result<(), (&'static str, String
         session_gen,
         gen,
         input_tx_slot,
+        pending_ddi_consent,
         cached_pairings,
         mut cancel_rx,
         egui_ctx,
@@ -1214,29 +1152,181 @@ async fn run_ios_session(ctx: IosSessionCtx) -> Result<(), (&'static str, String
         if major_ios > 0 && major_ios < 17 {
             return Err((
                 "DDI",
-                format!("iOS {product_version} requires legacy DDI; Phase 2A supports iOS 17+ personalized DDI"),
+                format!("iOS {product_version} requires legacy DDI; Phase 2 supports iOS 17+ personalized DDI"),
             ));
         }
-        let (found_ddi, searched_paths) = locate_local_ddi(&build_version);
-        let Some(ddi_dir) = found_ddi else {
-            let target_hint = appdata_ddi_target_dir(&build_version)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| format!("%APPDATA%\\AchlysSync\\ddi\\{build_version}"));
-            let searched_list = searched_paths
-                .iter()
-                .map(|p| format!("- {}", p.display()))
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err((
-                "DDI",
-                format!(
-                    "Personalized DDI for iOS {product_version} ({build_version}) is not mounted and no valid local cache was found.\nRequired files: {}\nRecommended cache location: {target_hint}\nPaths checked:\n{searched_list}",
-                    DDI_REQUIRED_FILES.join(", ")
-                ),
-            ));
+
+        let ddi_dir = loop {
+            update_status(
+                &snapshot_tx,
+                &egui_ctx,
+                &session_gen,
+                gen,
+                "DDI: verifying local cache...".into(),
+            );
+            let (found_ddi, validation, searched_paths) = locate_verified_local_ddi(&build_version);
+            if let Some(valid_dir) = found_ddi {
+                break valid_dir;
+            }
+
+            let target_dir = appdata_ddi_target_dir(&build_version).ok_or_else(|| {
+                (
+                    "DDI",
+                    "Cannot resolve %APPDATA% DDI cache directory. Use 'Import DDI Folder' to supply files manually.".to_string(),
+                )
+            })?;
+            let Some(manifest) = lookup_ddi_manifest(&build_version) else {
+                let searched_list = searched_paths
+                    .iter()
+                    .map(|p| format!("- {}", p.display()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Err((
+                    "DDI",
+                    format!(
+                        "DDI untuk build iOS {product_version} ({build_version}) belum didukung untuk unduhan otomatis.\nUse 'Import DDI Folder' to select a folder containing {}.\nPaths checked:\n{searched_list}",
+                        DDI_REQUIRED_FILES.join(", ")
+                    ),
+                ));
+            };
+
+            let reason = match validation {
+                DdiCacheValidation::Corrupt { detail } => DdiConsentReason::CorruptCache(detail),
+                DdiCacheValidation::Missing | DdiCacheValidation::Valid => {
+                    DdiConsentReason::MissingCache
+                }
+            };
+            let req = DdiConsentRequest {
+                ios_version: product_version.clone(),
+                build_version: build_version.clone(),
+                source_label: manifest.source_label.to_string(),
+                release_url: manifest.release_url.to_string(),
+                target_dir: target_dir.clone(),
+                total_bytes: manifest.total_bytes(),
+                reason,
+            };
+
+            let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
+            if let Ok(mut slot) = pending_ddi_consent.lock() {
+                *slot = Some((req, decision_tx));
+            }
+            update_status(
+                &snapshot_tx,
+                &egui_ctx,
+                &session_gen,
+                gen,
+                "DDI: waiting for download approval...".into(),
+            );
+            let decision = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    if let Ok(mut slot) = pending_ddi_consent.lock() {
+                        *slot = None;
+                    }
+                    return Ok(());
+                }
+                res = decision_rx => {
+                    if let Ok(mut slot) = pending_ddi_consent.lock() {
+                        *slot = None;
+                    }
+                    res.unwrap_or(DdiConsentDecision::Decline)
+                }
+            };
+
+            match decision {
+                DdiConsentDecision::Decline => {
+                    return Err((
+                        "DDI",
+                        "DDI download declined. No files were downloaded. Connect an Android device or click Reconnect / Import DDI Folder when ready.".into(),
+                    ));
+                }
+                DdiConsentDecision::RetryCache => {
+                    continue;
+                }
+                DdiConsentDecision::Download => {
+                    update_status(
+                        &snapshot_tx,
+                        &egui_ctx,
+                        &session_gen,
+                        gen,
+                        format!("DDI: downloading {}...", manifest.ddi_tag),
+                    );
+                    let mut last_pct_logged: u32 = u32::MAX;
+                    let mut last_file_logged = String::new();
+                    let tx_dl = snapshot_tx.clone();
+                    let ctx_dl = egui_ctx.clone();
+                    let sg_dl = Arc::clone(&session_gen);
+                    let dl_res = download_and_verify_ddi(
+                        manifest,
+                        &target_dir,
+                        &mut cancel_rx,
+                        |done, total, file_name| {
+                            let pct = ((done as f64 / total.max(1) as f64) * 100.0)
+                                .round()
+                                .clamp(0.0, 100.0) as u32;
+                            if pct != last_pct_logged || file_name != last_file_logged {
+                                last_pct_logged = pct;
+                                last_file_logged.clear();
+                                last_file_logged.push_str(file_name);
+                                let done_mib = done as f64 / (1024.0 * 1024.0);
+                                let total_mib = total as f64 / (1024.0 * 1024.0);
+                                update_status(
+                                    &tx_dl,
+                                    &ctx_dl,
+                                    &sg_dl,
+                                    gen,
+                                    format!(
+                                        "DDI: downloading {file_name} ({pct}%, {done_mib:.1}/{total_mib:.1} MiB)..."
+                                    ),
+                                );
+                            }
+                        },
+                    )
+                    .await;
+                    match dl_res {
+                        Ok(()) => {
+                            update_status(
+                                &snapshot_tx,
+                                &egui_ctx,
+                                &session_gen,
+                                gen,
+                                "DDI: SHA-256 verified, mounting...".into(),
+                            );
+                            continue;
+                        }
+                        Err(DdiDownloadError::Cancelled) => return Ok(()),
+                        Err(DdiDownloadError::Network(msg)) => {
+                            return Err((
+                                "DDI",
+                                format!(
+                                    "Offline or download source unreachable ({msg}). Check your internet connection or use 'Import DDI Folder' to import local files manually. No partial cache was saved."
+                                ),
+                            ));
+                        }
+                        Err(err @ DdiDownloadError::ChecksumMismatch { .. })
+                        | Err(err @ DdiDownloadError::SizeMismatch { .. }) => {
+                            return Err((
+                                "DDI",
+                                format!(
+                                    "Downloaded DDI failed verification ({err}). Temporary files were deleted and NOT mounted."
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            return Err((
+                                "DDI",
+                                format!(
+                                    "DDI download failed ({err}). Use 'Import DDI Folder' to import local files manually. No partial cache was saved."
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
         };
+
         info!(
-            "Using local DDI cache from {} for iOS {} ({})",
+            "Using verified local DDI cache from {} for iOS {} ({})",
             ddi_dir.display(),
             product_version,
             build_version
@@ -2212,27 +2302,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ddi_search_order_prefers_appdata_then_exe_then_spike_ancestor() {
-        let appdata = PathBuf::from(r"C:\Users\u\AppData\Roaming");
-        let exe = PathBuf::from(r"D:\repo\dist\Achlys-Sync\AchlysSync.exe");
-        let cwd = PathBuf::from(r"C:\Windows\System32");
-        let paths = build_ddi_search_paths("24B119", Some(appdata), Some(exe), Some(cwd));
-        assert_eq!(
-            paths[0],
-            PathBuf::from(r"C:\Users\u\AppData\Roaming\AchlysSync\ddi\24B119")
-        );
-        assert_eq!(
-            paths[1],
-            PathBuf::from(r"C:\Users\u\AppData\Roaming\AchlysSync\ddi")
-        );
-        assert_eq!(
-            paths[2],
-            PathBuf::from(r"D:\repo\dist\Achlys-Sync\ddi\24B119")
-        );
-        assert!(paths.contains(&PathBuf::from(r"D:\repo\spikes\iphone_spike\ddi")));
-    }
-
-    #[test]
     fn sanitize_udid_filename_rejects_traversal() {
         assert_eq!(
             sanitize_udid_filename("00008101-000104E63AD8001E"),
@@ -2241,27 +2310,6 @@ mod tests {
         assert_eq!(sanitize_udid_filename("../secret"), None);
         assert_eq!(sanitize_udid_filename("a/b"), None);
         assert_eq!(sanitize_udid_filename(""), None);
-    }
-
-    #[test]
-    fn copy_ddi_to_dir_copies_all_required_files() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("achlys_ddi_test_{stamp}"));
-        let src = root.join("src");
-        let dst = root.join("dst");
-        std::fs::create_dir_all(&src).unwrap();
-        for name in DDI_REQUIRED_FILES {
-            std::fs::write(src.join(name), name.as_bytes()).unwrap();
-        }
-        assert!(is_valid_ddi_dir(&src));
-        copy_ddi_to_dir(&src, &dst).unwrap();
-        assert!(is_valid_ddi_dir(&dst));
-        // Second call is idempotent.
-        copy_ddi_to_dir(&src, &dst).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

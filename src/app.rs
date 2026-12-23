@@ -11,7 +11,10 @@ use crate::adb::{
 };
 use crate::audio::list_output_devices;
 use crate::input::InputController;
-use crate::ios::{scan_usb_ios_devices, IosDeviceSummary};
+use crate::ios::{
+    scan_usb_ios_devices, verify_and_import_ddi_dir, DdiConsentDecision, DdiConsentReason,
+    DdiConsentRequest, DdiImportResult, IosDeviceSummary,
+};
 use crate::mirror::decoder::verify_ffmpeg_runtime;
 use crate::mirror::gl_renderer::GlYuvVideoView;
 use crate::state::backend::{
@@ -32,6 +35,30 @@ const BRAND_LOGO_RGBA_64: &[u8] = include_bytes!("../assets/achlys-sync-64.rgba"
 
 extern "C" {
     fn rm_send_window_to_back() -> std::ffi::c_int;
+    fn rm_pick_folder_dialog(
+        out_utf8: *mut std::ffi::c_char,
+        cap: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+fn pick_folder_win32() -> Option<std::path::PathBuf> {
+    let mut buf = vec![0u8; 4096];
+    let rc = unsafe {
+        rm_pick_folder_dialog(
+            buf.as_mut_ptr() as *mut std::ffi::c_char,
+            buf.len() as std::ffi::c_int,
+        )
+    };
+    if rc == 0 {
+        return None;
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let s = std::str::from_utf8(&buf[..nul]).ok()?;
+    if s.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(s))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +77,10 @@ enum StageMode {
 enum BgEvent {
     Discovery(Box<Result<DiscoverySnapshot, String>>),
     IosDiscovery(Vec<IosDeviceSummary>),
+    DdiImported {
+        from_consent: bool,
+        result: Result<DdiImportResult, String>,
+    },
     LinksProvisioned(Result<HybridProvisionReport, String>),
     WifiPaired(Result<String, String>),
     WifiConnected(Result<String, String>),
@@ -78,6 +109,8 @@ pub struct AchlysSyncApp {
     ios_manual_stop: bool,
     ios_reconnect_attempts: u32,
     ios_reconnect_after: Option<Instant>,
+    ddi_import_busy: bool,
+    ddi_import_feedback: Option<(bool, String)>,
     selected_hw_serial: Option<String>,
     scanning_devices: bool,
     manual_scanning: bool,
@@ -158,6 +191,8 @@ impl AchlysSyncApp {
             ios_manual_stop: false,
             ios_reconnect_attempts: 0,
             ios_reconnect_after: None,
+            ddi_import_busy: false,
+            ddi_import_feedback: None,
             selected_hw_serial: None,
             scanning_devices: false,
             manual_scanning: false,
@@ -237,6 +272,45 @@ impl AchlysSyncApp {
         self.ios_manual_stop = true;
         self.ios_reconnect_attempts = 0;
         self.ios_reconnect_after = None;
+        self.ddi_import_feedback = None;
+    }
+
+    pub(super) fn trigger_ddi_manual_import(
+        &mut self,
+        ctx: egui::Context,
+        build_version: String,
+        from_consent: bool,
+    ) {
+        if self.ddi_import_busy {
+            return;
+        }
+        if build_version.trim().is_empty() {
+            self.ddi_import_feedback = Some((
+                false,
+                "iOS build version is not available yet. Reconnect your iPhone and try again."
+                    .into(),
+            ));
+            return;
+        }
+        self.ddi_import_busy = true;
+        self.ddi_import_feedback = None;
+        let tx = self.bg_tx.clone();
+        self.runtime.spawn_blocking(move || {
+            let Some(folder) = pick_folder_win32() else {
+                let _ = tx.send(BgEvent::DdiImported {
+                    from_consent,
+                    result: Err("Folder selection cancelled.".into()),
+                });
+                ctx.request_repaint();
+                return;
+            };
+            let result = verify_and_import_ddi_dir(&folder, &build_version);
+            let _ = tx.send(BgEvent::DdiImported {
+                from_consent,
+                result,
+            });
+            ctx.request_repaint();
+        });
     }
 
     fn spawn_ios_scan(&mut self, ctx: egui::Context) {
@@ -643,6 +717,7 @@ impl AchlysSyncApp {
             };
             self.ios_manual_stop = false;
             self.ios_reconnect_after = None;
+            self.ddi_import_feedback = None;
             self.last_frame_seq = 0;
             self.yuv_video_view.clear();
             self.phone_screen_off = false;
@@ -860,6 +935,37 @@ impl AchlysSyncApp {
                         && self.ios_devices.len() == 1
                     {
                         self.selected_ios_udid = Some(self.ios_devices[0].udid.clone());
+                    }
+                }
+                BgEvent::DdiImported {
+                    from_consent,
+                    result,
+                } => {
+                    self.ddi_import_busy = false;
+                    match result {
+                        Ok(info) => {
+                            let check_note = if info.verified_checksums {
+                                "SHA-256 verified"
+                            } else {
+                                "checksum manifest unavailable for this build"
+                            };
+                            self.ddi_import_feedback = Some((
+                                true,
+                                format!(
+                                    "Imported DDI into {} ({check_note}).",
+                                    info.target_dir.display()
+                                ),
+                            ));
+                            if from_consent {
+                                self.session
+                                    .respond_ddi_consent(DdiConsentDecision::RetryCache);
+                            }
+                        }
+                        Err(msg) => {
+                            if msg != "Folder selection cancelled." {
+                                self.ddi_import_feedback = Some((false, msg));
+                            }
+                        }
                     }
                 }
                 BgEvent::LinksProvisioned(res) => {
@@ -1148,6 +1254,10 @@ impl eframe::App for AchlysSyncApp {
                     });
             }
         }
+
+        if let Some(req) = self.session.pending_ddi_consent() {
+            self.render_ddi_consent_modal(&ctx, &pal, &req);
+        }
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
@@ -1160,6 +1270,180 @@ impl eframe::App for AchlysSyncApp {
         }
         self.session
             .shutdown_on_exit(self.settings.stop_adb_on_exit);
+    }
+}
+
+impl AchlysSyncApp {
+    fn render_ddi_consent_modal(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &Palette,
+        req: &DdiConsentRequest,
+    ) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.ddi_import_feedback = None;
+            self.session
+                .respond_ddi_consent(DdiConsentDecision::Decline);
+            return;
+        }
+
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("ddi_consent_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(155));
+            });
+
+        let is_corrupt = matches!(req.reason, DdiConsentReason::CorruptCache(_));
+        let title = if is_corrupt {
+            "Re-download Corrupted DDI?"
+        } else {
+            "Download Developer Disk Image (DDI)?"
+        };
+        let total_mib = req.total_bytes as f64 / (1024.0 * 1024.0);
+
+        egui::Window::new(title)
+            .id(egui::Id::unique("ddi_consent_window"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(egui::vec2(520.0, 0.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                if let DdiConsentReason::CorruptCache(ref detail) = req.reason {
+                    ui.colored_label(
+                        pal.status_warn,
+                        format!("Existing cached DDI failed verification and will not be mounted: {detail}"),
+                    );
+                    ui.add_space(8.0);
+                }
+
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "iOS {} ({}) needs a personalized Developer Disk Image to mirror over USB.",
+                            req.ios_version, req.build_version
+                        ))
+                        .size(13.0)
+                        .color(pal.text_primary),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+
+                egui::Frame::new()
+                    .fill(pal.card)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("Source: {}", req.source_label))
+                                .size(12.0)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&req.release_url)
+                                    .size(11.0)
+                                    .color(pal.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Total size: {total_mib:.1} MiB ({} bytes, 3 files verified with SHA-256)",
+                                req.total_bytes
+                            ))
+                            .size(12.0)
+                            .color(pal.text_primary),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "Cache folder: {}",
+                                    req.target_dir.display()
+                                ))
+                                .size(11.5)
+                                .color(pal.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                    });
+
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Note: First-time mounting also contacts Apple's TSS server over the internet to personalize this image for your iPhone. Subsequent sessions reuse the verified local cache offline.",
+                        )
+                        .size(11.5)
+                        .color(pal.text_secondary),
+                    )
+                    .wrap(),
+                );
+
+                if let Some((ok, ref msg)) = self.ddi_import_feedback {
+                    ui.add_space(8.0);
+                    let color = if ok { pal.status_ok } else { pal.status_err };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(msg).size(11.5).color(color)).wrap(),
+                    );
+                }
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let dl_label = if is_corrupt {
+                        "Re-download & Verify"
+                    } else {
+                        "Download & Verify"
+                    };
+                    if ui
+                        .add_enabled(!self.ddi_import_busy, theme::primary_button(dl_label, pal))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.ddi_import_feedback = None;
+                        self.session
+                            .respond_ddi_consent(DdiConsentDecision::Download);
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.ddi_import_busy,
+                            egui::Button::new("Import Folder..."),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.trigger_ddi_manual_import(
+                            ctx.clone(),
+                            req.build_version.clone(),
+                            true,
+                        );
+                    }
+                    if ui
+                        .add(egui::Button::new("Decline"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.ddi_import_feedback = None;
+                        self.session
+                            .respond_ddi_consent(DdiConsentDecision::Decline);
+                    }
+                });
+            });
     }
 }
 

@@ -1,8 +1,11 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
 #define PSAPI_VERSION 2
 #include <windows.h>
+#include <objbase.h>
 #include <psapi.h>
+#include <shobjidl.h>
 #include <tlhelp32.h>
 #include <stdint.h>
 
@@ -163,6 +166,62 @@ int rm_query_process_metrics(RmProcessMetrics *out) {
     out->thread_count = count_process_threads(GetCurrentProcessId());
     return 1;
 }
+
+int rm_pick_folder_dialog(char *out_utf8, int cap) {
+    if (!out_utf8 || cap <= 1) {
+        return 0;
+    }
+    out_utf8[0] = '\0';
+
+    HRESULT hr_com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    BOOL need_uninit = (hr_com == S_OK || hr_com == S_FALSE);
+    if (FAILED(hr_com) && hr_com != RPC_E_CHANGED_MODE) {
+        return 0;
+    }
+
+    IFileOpenDialog *dlg = NULL;
+    HRESULT hr = CoCreateInstance(
+        &CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
+        &IID_IFileOpenDialog, (void **)&dlg);
+    int picked = 0;
+    if (SUCCEEDED(hr) && dlg) {
+        DWORD opts = 0;
+        if (SUCCEEDED(IFileOpenDialog_GetOptions(dlg, &opts))) {
+            IFileOpenDialog_SetOptions(
+                dlg, opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        }
+        IFileOpenDialog_SetTitle(dlg, L"Select folder containing Developer Disk Image files");
+
+        FindSelfCtx ctx;
+        ctx.pid = GetCurrentProcessId();
+        ctx.primary = NULL;
+        ctx.fallback = NULL;
+        EnumWindows(enum_find_self_cb, (LPARAM)&ctx);
+        HWND owner = ctx.primary ? ctx.primary : ctx.fallback;
+
+        hr = IFileOpenDialog_Show(dlg, owner);
+        if (SUCCEEDED(hr)) {
+            IShellItem *item = NULL;
+            if (SUCCEEDED(IFileOpenDialog_GetResult(dlg, &item)) && item) {
+                PWSTR path_w = NULL;
+                if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path_w)) && path_w) {
+                    int n = WideCharToMultiByte(CP_UTF8, 0, path_w, -1, out_utf8, cap, NULL, NULL);
+                    if (n > 0) {
+                        picked = 1;
+                    }
+                    CoTaskMemFree(path_w);
+                }
+                IShellItem_Release(item);
+            }
+        }
+        IFileOpenDialog_Release(dlg);
+    }
+
+    if (need_uninit) {
+        CoUninitialize();
+    }
+    return picked;
+}
 #else
 #include <stdint.h>
 typedef struct RmProcessMetrics {
@@ -180,6 +239,12 @@ int rm_send_window_to_back(void) {
 
 int rm_query_process_metrics(RmProcessMetrics *out) {
     (void)out;
+    return 0;
+}
+
+int rm_pick_folder_dialog(char *out_utf8, int cap) {
+    (void)out_utf8;
+    (void)cap;
     return 0;
 }
 #endif

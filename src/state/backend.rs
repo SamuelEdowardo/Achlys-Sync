@@ -1,5 +1,5 @@
 use crate::adb::{AdbClient, DiscoverySnapshot, HybridProvisionReport, MdnsAdbService};
-use crate::ios::IosBackend;
+use crate::ios::{DdiConsentDecision, DdiConsentRequest, IosBackend};
 use crate::mirror::decoder::LatestFrameSlot;
 use crate::mirror::server::locate_scrcpy_server;
 use crate::state::metrics::PipelineCounters;
@@ -293,6 +293,19 @@ impl DeviceBackend {
         match self {
             Self::Android(b) => b.session.input_sender(),
             Self::Ios(b) => b.input_sender(),
+        }
+    }
+
+    pub fn pending_ddi_consent(&self) -> Option<DdiConsentRequest> {
+        match self {
+            Self::Android(_) => None,
+            Self::Ios(b) => b.pending_ddi_consent(),
+        }
+    }
+
+    pub fn respond_ddi_consent(&self, decision: DdiConsentDecision) {
+        if let Self::Ios(b) = self {
+            b.respond_ddi_consent(decision);
         }
     }
 

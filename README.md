@@ -56,6 +56,8 @@ cargo test
 
 ## Licensing & Bundled Components
 
+Achlys Sync is licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later). See [LICENSE](LICENSE) for the full license text.
+
 - **scrcpy-server (v5.0.1):** Included in `resources/scrcpy-server` under Apache-2.0 / GPLv3 notices (`resources/scrcpy-server.LICENSE.txt`).
 - **FFmpeg (9.1 shared):** Bundled in `resources/ffmpeg/` under **GPLv3** (`resources/ffmpeg/LICENSE`).
 - **Android Platform Tools (ADB):** Bundled in `resources/adb/` (`resources/adb/NOTICE.txt`).
